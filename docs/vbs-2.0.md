@@ -1,5 +1,10 @@
 # VBS 2.0
 
+> [!NOTE]
+> No current release requires VBS 2.0 (Phantom Blade Zero now has a Proper
+> release). You can skip this page and do not need `artitux_kmod` unless you
+> want per-process UMIP handling or are running an older VBS 2.0 release.
+
 ## How Artitux selects the mode
 
 Artitux recognizes VBS 2.0 releases by itself: their `artifact.dll` contains

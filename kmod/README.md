@@ -2,6 +2,11 @@
 
 Per-process `XCR0 = 0x7` and UMIP (`SGDT`/`SIDT` limit) DKMS kernel module for Artitux.
 
+> [!NOTE]
+> `artitux_kmod` is optional. No current release requires VBS 2.0 (`XCR0 = 0x7`),
+> so you do not need this module unless you want per-process UMIP handling
+> instead of `umip_patch` (or are running an older VBS 2.0 release).
+
 ## Install
 
 Requires `dkms`, `make`, your kernel's compiler (`gcc`, or `clang`/`llvm` on Clang-built kernels), and the kernel headers for your running kernel (`uname -r`).

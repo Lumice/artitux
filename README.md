@@ -44,9 +44,11 @@ executable. If a game already works with LinUwUx, use LinUwUx.
 - Crimson Desert
 - Stellar Blade
 - Final Fantasy Resonance v1.0.1.0
-- Phantom Blade Zero build 26367565 (VBS 2.0)
+- Phantom Blade Zero build 26367565 (VBS 2.0; Artitux is not needed for the
+  Proper release)
 
-VBS 2.0 support is experimental. See [VBS 2.0](#vbs-20).
+VBS 2.0 support is experimental, and no current release requires it. See
+[VBS 2.0](#vbs-20).
 
 ## Requirements
 
@@ -56,9 +58,9 @@ VBS 2.0 support is experimental. See [VBS 2.0](#vbs-20).
 - CPUID faulting, FSGSBASE in user space, and UMIP disabled or handled.
   `artitux --check` checks all of these:
   - **UMIP**: Intel 9th generation and newer and AMD Ryzen 3000 and newer
-    usually have it. Install the included `artitux_kmod` module in
-    [kmod/](kmod/README.md) (recommended: handles both UMIP and VBS 2.0
-    `XCR0 = 0x7` per-process), or load `umip_patch`. The `clearcpuid=514`
+    usually have it. Load `umip_patch`, or install the optional
+    [artitux_kmod](kmod/README.md) module if you want per-process UMIP handling
+    (it also handles per-process `XCR0 = 0x7` for VBS 2.0). The `clearcpuid=514`
     kernel parameter is not tested yet.
   - **CPUID faulting**: AMD AM4 CPUs up to the Ryzen 5000 series and the Steam
     Deck need the `cpuid_fault_emulation` DKMS module (not included). It needs
@@ -69,12 +71,16 @@ Native 32-bit Wine processes cannot load the library and may print a
 
 ## VBS 2.0
 
+No current release requires VBS 2.0 (Phantom Blade Zero now has a Proper
+release), so you do not need any `XCR0` setup or `artitux_kmod` unless you want
+per-process UMIP handling or are running an older VBS 2.0 release.
+
 Artitux selects VBS 1.9 or VBS 2.0 mode by itself. VBS 2.0 releases need the
 CPU state XCR0 to be `0x7`. The `XCR0` line in `artitux --check` shows whether
-your system is ready. Install the included [artitux_kmod](kmod/README.md)
-module to apply `XCR0 = 0x7` automatically only to VBS 2.0 games while keeping
-AVX-512 enabled for everything else, or use a `clearcpuid` kernel parameter.
-See [docs/vbs-2.0.md](docs/vbs-2.0.md) for setup steps.
+your system is ready. You can either install the included
+[artitux_kmod](kmod/README.md) module to apply `XCR0 = 0x7` only to VBS 2.0
+games while keeping AVX-512 enabled for everything else, or use a `clearcpuid`
+kernel parameter. See [docs/vbs-2.0.md](docs/vbs-2.0.md) for setup steps.
 
 ## Troubleshooting
 

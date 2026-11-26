@@ -27,14 +27,12 @@ const EXPORTS: &[&str] = &[
     "mprotect",
     "setenv",
     "unsetenv",
-    "gettimeofday",
 ];
 
 const ANCHORS: &[&str] = &[
     "artitux_setup_debug",
     "artitux_setup_gamescope",
     "artitux_setup_environment",
-    "artitux_setup_faketime",
     "artitux_setup_hooks",
 ];
 

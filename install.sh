@@ -235,15 +235,15 @@ preload="${LD_PRELOAD-}"
 command_name="${1##*/}"
 filtered=
 old_ifs=$IFS
-IFS=:
+IFS=":$old_ifs"
 for entry in $preload; do
     [ -n "$entry" ] || continue
     case "$entry" in
         "$lib") continue ;;
     esac
     if [ "$command_name" = gamescope ]; then
-        case "$entry" in
-            *gameoverlayrenderer.so*) continue ;;
+        case "${entry##*/}" in
+            gameoverlayrenderer.so) continue ;;
         esac
     fi
     filtered="${filtered:+$filtered:}$entry"

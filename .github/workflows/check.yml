@@ -13,6 +13,7 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo doc --workspace --no-deps --locked
       - run: cargo xtask build
+      - run: bash tests/launcher.sh target/runtime/Artitux.so
       - run: readelf -W --version-info target/runtime/Artitux.so
       - name: Component lint configurations
         run: |

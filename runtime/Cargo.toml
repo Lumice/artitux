@@ -11,7 +11,7 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [features]
-default = ["cpuid", "hooks", "syscall", "kuser", "faketime", "gamescope", "debug", "environment", "artifact"]
+default = ["cpuid", "hooks", "syscall", "kuser", "gamescope", "debug", "environment", "artifact"]
 cpuid = []
 hooks = []
 syscall = []

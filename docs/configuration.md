@@ -9,7 +9,7 @@ Set these variables before the wrapper in the launch options, for example
 | `ARTITUX_XCR0=1` or `0` | Forces or disables per-process `XCR0 = 0x7` via `artitux_kmod` (`/dev/artitux`) |
 | `ARTITUX_UMIP=0` | Disables per-process UMIP arming via `artitux_kmod` (`/dev/artitux`) |
 | `ARTITUX_DEBUG=1` | Turns on diagnostics |
-| `ARTITUX_LOG=/absolute/path.log` | Writes diagnostics to a private file |
+| `ARTITUX_LOG=/absolute/path.log` | Writes diagnostics to this file when `ARTITUX_DEBUG=1` is set |
 | `ARTITUX_STEAM_IDS=0` | Turns off the [Steam app ID](#steam-app-id) handling |
 | `ARTITUX_WIN32U_FREE_GUARD=1` | Guards against a duplicate `free` in `win32u` |
 | `ARTITUX_RESOLVER_BRIDGE=0` | Diagnosis only. Artifact games need the bridge |

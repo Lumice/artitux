@@ -12,8 +12,8 @@ Add this line under **Properties > Launch Options**:
 ```
 
 Put environment variables before it, for example
-`PROTON_LOG=1 /home/USERNAME/.local/bin/artitux %command%`. Flatpak Steam must
-be able to read `~/.local/share/artitux/Artitux.so`.
+`PROTON_LOG=1 /home/USERNAME/.local/bin/artitux %command%`. Flatpak Steam
+needs permission to run the wrapper and read `~/.local/share/artitux/Artitux.so`.
 
 ## Gamescope and MangoHud
 
@@ -41,10 +41,11 @@ With Gamescope, put `artitux` before Gamescope so it stays loaded:
 - Heroic, Bottles, and other frontends: Put `/home/USERNAME/.local/bin/artitux`
   in the game's **Wrapper** or **Command prefix** field.
 
-Flatpak launchers need access to the installed library. If a launcher accepts
-only environment variables, set
+If a launcher accepts only environment variables, set
 `LD_PRELOAD=/home/USERNAME/.local/share/artitux/Artitux.so`. The path must not
-contain spaces or colons.
+contain spaces or colons. This loads the library directly. Use the wrapper if
+you need it to read the game's Steam app ID, arm the per-process kernel module,
+or filter the Steam overlay from Gamescope's preload list.
 
 ## Installer options
 

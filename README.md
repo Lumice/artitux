@@ -120,6 +120,10 @@ rm -f "$HOME/.local/bin/artitux" "$HOME/.local/share/artitux/Artitux.so"
 If you installed with `--global`, also remove `/usr/local/bin/artitux`. Then
 remove `artitux` from your launch options.
 
+If you also installed the optional kernel module, close any games using it and
+run `sudo make -C kmod uninstall-dkms` from the Artitux source directory.
+See the [kernel module uninstall instructions](kmod/README.md#uninstall).
+
 ## AI disclosure
 
 AI coding assistants helped develop this fork. Changes are checked with

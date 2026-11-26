@@ -40,11 +40,10 @@ timeout -k 5 45s qemu-system-x86_64 \
     -m 512M \
     -display none \
     -monitor none \
-    -serial "file:$TMP/serial.log" \
+    -serial stdio \
     -no-reboot \
     -kernel "$KERNEL" \
     -initrd "$TMP/initramfs.cpio.gz" \
-    -append "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=4" </dev/null
+    -append "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=4" </dev/null | tee "$TMP/serial.log"
 
-cat "$TMP/serial.log"
 grep -q "VM TEST RESULT: ALL PASSED" "$TMP/serial.log"

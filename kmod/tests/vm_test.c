@@ -410,12 +410,28 @@ static int load_module(void)
 
 int main(int argc, char **argv)
 {
-	if (argc >= 3 && strcmp(argv[1], "--worker") == 0) {
-		uint64_t hx = strtoull(argv[3], NULL, 0);
+	if (argc > 1) {
+		if (argc != 4 || strcmp(argv[1], "--worker") != 0) {
+			fprintf(stderr, "Usage: %s --worker {umip-only|xcr0-test} HOST_XCR0\n", argv[0]);
+			return 2;
+		}
+		char *end;
+		errno = 0;
+		uint64_t hx = strtoull(argv[3], &end, 0);
+		if (argv[3][0] < '0' || argv[3][0] > '9' || *end || errno == ERANGE) {
+			fprintf(stderr, "Invalid host XCR0: %s\n", argv[3]);
+			return 2;
+		}
 		if (strcmp(argv[2], "umip-only") == 0)
 			return run_umip_only_worker(hx);
 		if (strcmp(argv[2], "xcr0-test") == 0)
 			return run_xcr0_worker(hx);
+		fprintf(stderr, "Unknown worker: %s\n", argv[2]);
+		return 2;
+	}
+
+	if (getpid() != 1) {
+		fprintf(stderr, "Run make vm-test to start the suite as guest init\n");
 		return 2;
 	}
 

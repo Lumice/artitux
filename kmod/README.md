@@ -20,6 +20,10 @@ sudo make install-dkms
 
 `sudo make install-dkms` builds and installs the module via DKMS (for both first-time installs and upgrades), enables autoloading at boot (`/etc/modules-load.d/artitux.conf`), and loads `artitux_kmod` right away. If Secure Boot is enabled, DKMS MOK signing must be configured so `modprobe` can load the module.
 
+An upgrade builds in a private DKMS tree before switching the target kernel. If the build fails, the installer prints the compiler log. If installation or loading fails, it attempts to restore the previous build. A running game can hold the old module open. In that case, reload the module after closing the game or reboot.
+
+Reinstalling identical sources on a kernel with a working installation reuses its build. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.3.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
+
 Verify that it is active:
 
 ```sh
@@ -52,7 +56,7 @@ You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C
   make vm-test
   ```
 
-  `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
+  The full suite requires a host that exposes UMIP and AVX-512 to the guest. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
 
 ## How it works
 

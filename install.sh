@@ -100,6 +100,15 @@ check() {
         return 1
     }
 
+    kmod_status=""
+    if [ -d /sys/module/artitux_kmod ]; then
+        kmod_status=$(cat /dev/artitux 2>/dev/null) || kmod_status=""
+    fi
+    kmod_has() {
+        case " $kmod_status " in *" $1 "*) return 0 ;; esac
+        return 1
+    }
+
     echo "artitux $version"
     if [ -r "$lib" ]; then
         report library ok "$lib"
@@ -111,10 +120,14 @@ check() {
         report UMIP unknown "cannot read the CPU flags from /proc/cpuinfo"
     elif ! has_flag umip; then
         report UMIP ok "disabled"
-    elif [ -d /sys/module/artitux_kmod ] && [ -w /dev/artitux ]; then
-        report UMIP ok "enabled, handled per-process by artitux_kmod"
     elif [ -d /sys/module/umip_patch ]; then
         report UMIP ok "enabled, but the umip_patch module is loaded"
+    elif kmod_has umip=1 && [ "$(cat /sys/module/artitux_kmod/parameters/umip_global 2>/dev/null)" = Y ]; then
+        report UMIP ok "handled globally by artitux_kmod"
+    elif [ "${ARTITUX_UMIP-1}" != 0 ] && [ -w /dev/artitux ] && kmod_has umip=1; then
+        report UMIP ok "enabled, handled per-process by artitux_kmod"
+    elif [ "${ARTITUX_UMIP-1}" != 0 ] && [ -d /sys/module/artitux_kmod ] && ! kmod_has umip=0 && ! kmod_has umip=1; then
+        report UMIP unknown "could not read UMIP capability from /dev/artitux"
     else
         report UMIP FAIL "enabled (see \"Requirements\" in the README)"
     fi
@@ -142,10 +155,22 @@ check() {
         if has_flag avx512f; then extra="avx512f"; fi
         if has_flag ospke; then extra="${extra:+$extra,}pku"; fi
         if has_flag amx_tile; then extra="${extra:+$extra,}amx_tile"; fi
-        if [ -z "$extra" ]; then
+        if kmod_has xcr0_native=1; then
             report XCR0 ok "0x7, ready for VBS 2.0"
-        elif [ -d /sys/module/artitux_kmod ] && [ -w /dev/artitux ]; then
-            report XCR0 ok "0x7 per-process for VBS 2.0 via artitux_kmod (host keeps $extra)"
+        elif [ -d /sys/module/artitux_kmod ]; then
+            if ! kmod_has xcr0_native=0; then
+                report XCR0 unknown "could not read XCR0 capability from /dev/artitux"
+            elif [ "${ARTITUX_XCR0:-${ARTITUX_VBS20:-1}}" = 0 ]; then
+                report XCR0 info "host XCR0 differs from 0x7; per-process arming is disabled"
+            elif kmod_has xcr0_hook=1 && [ -w /dev/artitux ]; then
+                report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod"
+            elif kmod_has xcr0_hook=0 || [ ! -w /dev/artitux ]; then
+                report XCR0 info "per-process XCR0 is unavailable (see docs/vbs-2.0.md)"
+            else
+                report XCR0 unknown "could not read XCR0 hook capability from /dev/artitux"
+            fi
+        elif [ -z "$extra" ]; then
+            report XCR0 ok "CPU flags indicate 0x7, ready for VBS 2.0"
         else
             report XCR0 info "not 0x7; VBS 2.0 needs clearcpuid=$extra (see docs/vbs-2.0.md)"
         fi
@@ -361,6 +386,8 @@ arm_kmod() {
             if [ "${ARTITUX_DEBUG-}" = 1 ]; then
                 echo "artitux: armed /dev/artitux ($req)" >&2
             fi
+        else
+            echo "artitux: failed to arm /dev/artitux ($req); continuing launch" >&2
         fi
     fi
 }

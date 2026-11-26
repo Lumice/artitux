@@ -32,3 +32,48 @@ fi
 env -u WINEPREFIX LD_PRELOAD="$installed" sh -c '
     test ! -e /proc/self/fd/67 && test ! -e /proc/self/fd/69
 ' 67<&- 69<&-
+
+# A GUID under a different key must not suppress the target key's first write.
+mkdir "$work/prefix"
+reg="$work/prefix/system.reg"
+cat > "$reg" <<'REG'
+WINE REGISTRY Version 2
+
+[System\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001] 42
+[Unrelated]
+"HwProfileGuid"="elsewhere"
+REG
+for pass in 1 2; do
+    env -u ARTITUX_HWPROFILE WINEPREFIX="$work/prefix" LD_PRELOAD="$installed" /bin/true
+    test "$(grep -c '^"HwProfileGuid"=' "$reg")" -eq 2
+done
+
+# Run the generated wrapper against synthetic module status and CPU flags.
+mkdir -p "$work/modules/artitux_kmod"
+printf 'flags : umip avx avx512f cpuid_fault\n' > "$work/cpuinfo"
+sed -e "s|/sys/module/|$work/modules/|g" -e "s|/dev/artitux|$work/device|g" \
+    -e "s|/proc/cpuinfo|$work/cpuinfo|g" "$work/.local/bin/artitux" > "$work/check"
+check_status() {
+    env -u ARTITUX_UMIP -u ARTITUX_XCR0 -u ARTITUX_VBS20 "$@" sh "$work/check" --check > "$work/status" || :
+}
+printf 'abi=1 umip=0 xcr0_hook=0 xcr0_native=0\n' > "$work/device"
+check_status
+grep -Eq '^  UMIP +FAIL ' "$work/status"
+grep -Eq '^  XCR0 +info ' "$work/status"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status
+grep -Eq '^  UMIP +ok ' "$work/status"
+grep -Eq '^  XCR0 +ok ' "$work/status"
+check_status ARTITUX_UMIP=0 ARTITUX_XCR0=0
+grep -Eq '^  UMIP +FAIL ' "$work/status"
+grep -Eq '^  XCR0 +info ' "$work/status"
+: > "$work/device"
+check_status
+grep -Eq '^  UMIP +unknown ' "$work/status"
+grep -Eq '^  XCR0 +unknown ' "$work/status"
+
+# A rejected device write is visible, and the requested command still runs.
+rm "$work/device"
+ln -s /dev/full "$work/device"
+env -u WINEPREFIX ARTITUX_UMIP=1 ARTITUX_XCR0=0 sh "$work/check" /bin/true 2>"$work/arm.log"
+grep -Fq 'failed to arm' "$work/arm.log"

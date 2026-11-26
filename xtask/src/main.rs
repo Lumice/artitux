@@ -140,6 +140,13 @@ impl Context {
         self.finish_link(&mut cmd, &library)?;
         verify_constructors(&library)?;
         if !self.debug {
+            let versions = process::checked(
+                Command::new("readelf")
+                    .env("LC_ALL", "C")
+                    .args(["-W", "--version-info"])
+                    .arg(&library),
+            )?;
+            verify_glibc_requirements(std::str::from_utf8(&versions.stdout)?)?;
             process::checked(Command::new("strip").arg("--strip-unneeded").arg(&library))?;
         }
         verify_elf(&library)?;
@@ -159,6 +166,45 @@ impl Context {
         );
         Ok(())
     }
+}
+
+/// Enforce the release ABI promised in README.md against imported versions.
+fn verify_glibc_requirements(version_info: &str) -> Result<()> {
+    let mut in_needs = false;
+    let mut saw_glibc = false;
+    for line in version_info.lines() {
+        if line.starts_with("Version ") {
+            in_needs = line.starts_with("Version needs section");
+        }
+        if !in_needs {
+            continue;
+        }
+        let Some((_, rest)) = line.split_once("Name: GLIBC_") else {
+            continue;
+        };
+        let version = rest
+            .split_whitespace()
+            .next()
+            .ok_or("empty glibc version")?;
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| format!("unsupported release requirement GLIBC_{version}"))?;
+        if parts.len() < 2
+            || parts[..2] > [2, 34][..]
+            || (parts[..2] == [2, 34] && parts[2..].iter().any(|&part| part != 0))
+        {
+            return Err(
+                format!("GLIBC_{version} exceeds the release baseline of glibc 2.34").into(),
+            );
+        }
+        saw_glibc = true;
+    }
+    if !saw_glibc {
+        return Err("readelf reported no imported glibc version requirements".into());
+    }
+    Ok(())
 }
 
 fn verify_elf(library: &Path) -> Result<()> {
@@ -346,6 +392,29 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod export_tests {
     use super::*;
+
+    #[test]
+    fn release_glibc_baseline_checks_imported_versions_numerically() {
+        for (name, allowed) in [
+            ("2.9", true),
+            ("2.3.4", true),
+            ("2.34", true),
+            ("2.34.1", false),
+            ("2.35", false),
+            ("ABI_DT_RELR", false),
+            ("PRIVATE", false),
+        ] {
+            let versions = format!(
+                "Version definition section '.gnu.version_d'\n  Name: GLIBC_2.99\nVersion needs section '.gnu.version_r'\n  0x0010: Name: GLIBC_{name}  Flags: none"
+            );
+            assert_eq!(
+                verify_glibc_requirements(&versions).is_ok(),
+                allowed,
+                "{name}"
+            );
+        }
+        assert!(verify_glibc_requirements("No version information found").is_err());
+    }
 
     #[test]
     fn exports_contain_only_unique_libc_interposers() {

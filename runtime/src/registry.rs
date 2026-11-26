@@ -11,9 +11,10 @@ use core::ffi::{CStr, c_void};
 const REGISTRY_NAME: &CStr = c"/system.reg";
 const DONE_ENV: &CStr = c"ARTITUX_HWPROFILE";
 const WINE_REGISTRY_MAGIC: &[u8] = b"WINE REGISTRY";
-const PROFILE_MARKER: &[u8] = b"Hardware Profiles\\\\0001";
-const GUID_MARKER: &[u8] = b"HwProfileGuid";
-const REGISTRY_SECTION: &CStr = c"\n[System\\\\CurrentControlSet\\\\Control\\\\IDConfigDB\\\\Hardware Profiles\\\\0001]\n\"HwProfileGuid\"=\"{12345678-1234-1234-1234-123456789012}\"\n";
+const PROFILE_HEADER: &CStr =
+    c"[System\\\\CurrentControlSet\\\\Control\\\\IDConfigDB\\\\Hardware Profiles\\\\0001]";
+const GUID_ASSIGNMENT: &[u8] = b"\"HwProfileGuid\"=";
+const GUID_VALUE: &CStr = c"\"HwProfileGuid\"=\"{12345678-1234-1234-1234-123456789012}\"";
 
 #[cfg(feature = "debug")]
 unsafe extern "C" {
@@ -29,12 +30,6 @@ fn log(message: &CStr) {
     let _ = message;
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
 fn registry_file_is_valid(file: *mut libc::FILE) -> bool {
     let mut header = [0u8; 64];
     unsafe { libc::rewind(file) };
@@ -42,39 +37,34 @@ fn registry_file_is_valid(file: *mut libc::FILE) -> bool {
     read >= WINE_REGISTRY_MAGIC.len() && header.starts_with(WINE_REGISTRY_MAGIC)
 }
 
-fn registry_already_present(file: *mut libc::FILE) -> bool {
-    let mut buffer = [0u8; 4096];
-    let mut window = [0u8; 64];
-    let mut window_len = 0usize;
+fn registry_already_present(file: *mut libc::FILE) -> Result<bool, ()> {
+    let mut buffer = [0; 4096];
+    let mut line_start = true;
     let mut in_profile = false;
     unsafe { libc::rewind(file) };
-    loop {
-        let read =
-            unsafe { libc::fread(buffer.as_mut_ptr().cast::<c_void>(), 1, buffer.len(), file) };
-        if read == 0 {
-            break;
-        }
-        for &byte in &buffer[..read] {
-            if window_len == window.len() {
-                window.copy_within(1.., 0);
-                window_len -= 1;
-            }
-            window[window_len] = byte;
-            window_len += 1;
-            let filled = &window[..window_len];
-            if !in_profile {
-                if contains(filled, PROFILE_MARKER) {
-                    in_profile = true;
-                    window_len = 0;
-                }
-                continue;
-            }
-            if contains(filled, GUID_MARKER) {
-                return true;
+    while !unsafe { libc::fgets(buffer.as_mut_ptr(), buffer.len() as _, file) }.is_null() {
+        let bytes = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes();
+        if line_start {
+            if bytes.starts_with(b"[") {
+                in_profile = bytes
+                    .get(..PROFILE_HEADER.to_bytes().len())
+                    .is_some_and(|key| key.eq_ignore_ascii_case(PROFILE_HEADER.to_bytes()));
+            } else if in_profile
+                && bytes
+                    .get(..GUID_ASSIGNMENT.len())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(GUID_ASSIGNMENT))
+            {
+                return Ok(true);
             }
         }
+        // A long registry value may span several reads.
+        line_start = bytes.ends_with(b"\n");
     }
-    false
+    if unsafe { libc::ferror(file) } != 0 {
+        Err(())
+    } else {
+        Ok(false)
+    }
 }
 
 fn mark_done() {
@@ -118,13 +108,18 @@ pub(crate) fn init_registry() {
         }
         return;
     }
-    if registry_already_present(file) {
-        unsafe {
-            libc::flock(libc::fileno(file), libc::LOCK_UN);
-            libc::fclose(file);
+    match registry_already_present(file) {
+        Ok(false) => {}
+        Ok(true) => {
+            unsafe { libc::fclose(file) };
+            mark_done();
+            return;
         }
-        mark_done();
-        return;
+        Err(()) => {
+            unsafe { libc::fclose(file) };
+            log(c"hwprofile_guid: failed to read system.reg");
+            return;
+        }
     }
     if unsafe { libc::fseek(file, 0, libc::SEEK_END) } != 0 {
         unsafe {
@@ -134,19 +129,16 @@ pub(crate) fn init_registry() {
         return;
     }
     let written = unsafe {
-        libc::fwrite(
-            REGISTRY_SECTION.as_ptr().cast::<c_void>(),
-            1,
-            REGISTRY_SECTION.to_bytes().len(),
+        libc::fprintf(
             file,
+            c"\n%s\n%s\n".as_ptr(),
+            PROFILE_HEADER.as_ptr(),
+            GUID_VALUE.as_ptr(),
         )
     };
-    unsafe {
-        libc::fflush(file);
-        libc::flock(libc::fileno(file), libc::LOCK_UN);
-        libc::fclose(file);
-    }
-    if written == REGISTRY_SECTION.to_bytes().len() {
+    // fclose flushes the stream while the descriptor still holds LOCK_EX.
+    let closed = unsafe { libc::fclose(file) };
+    if written >= 0 && closed == 0 {
         mark_done();
         log(c"hwprofile_guid: wrote HwProfileGuid into system.reg");
     } else {

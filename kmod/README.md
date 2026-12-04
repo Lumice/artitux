@@ -3,9 +3,10 @@
 Per-process `XCR0 = 0x7` and UMIP (`SGDT`/`SIDT` limit) DKMS kernel module for Artitux.
 
 > [!NOTE]
-> `artitux_kmod` is optional. No current release requires VBS 2.0 (`XCR0 = 0x7`),
-> so you do not need this module unless you want per-process UMIP handling
-> instead of `umip_patch` (or are running an older VBS 2.0 release).
+> `artitux_kmod` is optional. VBS 2.0 releases such as Rayman Origins Enhanced
+> Edition need `XCR0 = 0x7`, which this module (or a `clearcpuid` kernel
+> parameter) provides. VBS 1.9 games only need it if you want per-process UMIP
+> handling instead of `umip_patch`.
 
 ## Install
 

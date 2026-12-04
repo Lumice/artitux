@@ -19,10 +19,12 @@ Set these variables before the wrapper in the launch options, for example
 
 Artitux sets `PROTON_DISABLE_LSTEAMCLIENT=1` unless it is already set.
 
-On CPUs with more than 16 threads, it also limits Wine to 16 CPUs with
-`WINE_CPU_TOPOLOGY`, because Artifact reports at most 16. Without this, games
-such as Planet Zoo 2 stop at startup. Your own `WINE_CPU_TOPOLOGY` value takes
-precedence.
+Artifact always reports 16 CPUs, so Artitux also sets `WINE_CPU_TOPOLOGY` to
+give Wine 16 CPUs. On CPUs with more than 16 threads it uses the first 16. On
+CPUs with fewer than 16 threads (such as the Steam Deck) it repeats the
+available threads. Without this, Planet Zoo 2 stops at startup on larger CPUs,
+and Rayman Legends Retold shows "Initialization error 5" on smaller ones. Your
+own `WINE_CPU_TOPOLOGY` value takes precedence.
 
 ## Steam app ID
 

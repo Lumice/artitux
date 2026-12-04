@@ -45,32 +45,48 @@ pub fn override_capacity(existing: Option<usize>, dll_length: usize) -> Option<u
     prefix.checked_add(dll_length)?.checked_add(5)
 }
 
-/// Artifact presents at most this many processors in the PEB that game code
-/// reads, while Wine checks some requests against the host's real count. On
-/// larger hosts the two disagree: Wine's `SystemFunction036` asks for random
-/// bytes sized for 16 CPUs and Wine rejects the request, so `rand_s` and
-/// `std::random_device` fail (Planet Zoo 2's DirectStorage stops at startup).
+/// Artifact presents exactly this many processors (KUSER and CPUID), while
+/// Wine checks some requests against its own processor count. When the two
+/// disagree, requests sized for 16 CPUs fail:
+/// - On larger hosts, Wine's `SystemFunction036` rejects random bytes sized
+///   for 16 CPUs, so `rand_s` and `std::random_device` fail (Planet Zoo 2's
+///   DirectStorage stops at startup).
+/// - On smaller hosts, VMProtect sets a 16-CPU process affinity mask, Wine
+///   returns `STATUS_INVALID_PARAMETER`, and the game shows "Initialization
+///   error 5" (Rayman Legends Retold).
 pub const ARTIFACT_MAX_CPUS: usize = 16;
 
 /// `"16:"`, up to 16 four-digit CPU numbers with separators, and a NUL.
 pub const CPU_TOPOLOGY_CAPACITY: usize = 3 + ARTIFACT_MAX_CPUS * 5 + 1;
 
-/// Builds a NUL-terminated `WINE_CPU_TOPOLOGY` value that limits Wine to the
-/// first `ARTIFACT_MAX_CPUS` of `cpus` (ascending host CPU numbers). Returns
-/// the value length without the NUL, or `None` when no cap is needed or a
-/// CPU number does not fit.
+/// Builds a NUL-terminated `WINE_CPU_TOPOLOGY` value that gives Wine exactly
+/// `ARTIFACT_MAX_CPUS` logical processors from `cpus` (ascending host CPU
+/// numbers): the first 16 on larger hosts, and the host CPUs repeated in
+/// order on smaller ones. Returns the value length without the NUL, or `None`
+/// when the host already has exactly 16, `cpus` is empty, or a CPU number
+/// does not fit.
 pub fn cpu_topology(
     cpus: impl IntoIterator<Item = usize>,
     output: &mut [u8; CPU_TOPOLOGY_CAPACITY],
 ) -> Option<usize> {
     let mut chosen = [0usize; ARTIFACT_MAX_CPUS];
-    for (count, cpu) in cpus.into_iter().enumerate() {
-        if count == ARTIFACT_MAX_CPUS {
-            return write_topology(&chosen, output);
+    let mut found = 0;
+    let mut more = false;
+    for cpu in cpus {
+        if found == ARTIFACT_MAX_CPUS {
+            more = true;
+            break;
         }
-        chosen[count] = cpu;
+        chosen[found] = cpu;
+        found += 1;
     }
-    None
+    if found == 0 || (found == ARTIFACT_MAX_CPUS && !more) {
+        return None;
+    }
+    for index in found..ARTIFACT_MAX_CPUS {
+        chosen[index] = chosen[index % found];
+    }
+    write_topology(&chosen, output)
 }
 
 fn write_topology(cpus: &[usize], output: &mut [u8; CPU_TOPOLOGY_CAPACITY]) -> Option<usize> {
@@ -157,10 +173,29 @@ mod tests {
     }
 
     #[test]
-    fn hosts_with_sixteen_or_fewer_cpus_are_left_alone() {
-        assert!(topology(0..12).is_none());
+    fn hosts_with_exactly_sixteen_cpus_are_left_alone() {
         assert!(topology(0..16).is_none());
         assert!(topology([]).is_none());
+    }
+
+    #[test]
+    fn smaller_hosts_repeat_their_cpus_up_to_sixteen() {
+        assert_eq!(
+            topology(0..12).as_ref().map(Topology::bytes),
+            Some(b"16:0,1,2,3,4,5,6,7,8,9,10,11,0,1,2,3".as_slice())
+        );
+        assert_eq!(
+            topology(0..8).as_ref().map(Topology::bytes),
+            Some(b"16:0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7".as_slice())
+        );
+        assert_eq!(
+            topology([5]).as_ref().map(Topology::bytes),
+            Some(b"16:5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5".as_slice())
+        );
+        assert_eq!(
+            topology([2, 7, 9]).as_ref().map(Topology::bytes),
+            Some(b"16:2,7,9,2,7,9,2,7,9,2,7,9,2,7,9,2".as_slice())
+        );
     }
 
     #[test]

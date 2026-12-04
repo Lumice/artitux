@@ -186,8 +186,9 @@ fn game_executable_argument(argc: c_int, argv: *const *const c_char) -> Option<*
     windows_game.or(if windows_helper { None } else { unix_game })
 }
 
-/// Limits Wine to Artifact's processor count on larger hosts unless the user
-/// already chose a `WINE_CPU_TOPOLOGY` (see `ARTIFACT_MAX_CPUS`).
+/// Gives Wine Artifact's processor count (capped on larger hosts, repeated on
+/// smaller ones) unless the user already chose a `WINE_CPU_TOPOLOGY` (see
+/// `ARTIFACT_MAX_CPUS`).
 unsafe fn cap_cpu_topology() {
     let value = unsafe { libc::getenv(c"WINE_CPU_TOPOLOGY".as_ptr()) };
     if !value.is_null() && unsafe { value.read() } != 0 {

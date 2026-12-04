@@ -46,8 +46,10 @@ executable. If a game already works with LinUwUx, use LinUwUx.
 - Final Fantasy Resonance v1.0.1.0
 - Phantom Blade Zero build 26367565 (VBS 2.0; Artitux is not needed for the
   Proper release)
+- Rayman Legends Retold
+- Rayman Origins Enhanced Edition (VBS 2.0)
 
-VBS 2.0 support is experimental, and no current release requires it. See
+VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
 [VBS 2.0](#vbs-20).
 
 ## Requirements
@@ -71,9 +73,9 @@ Native 32-bit Wine processes cannot load the library and may print a
 
 ## VBS 2.0
 
-No current release requires VBS 2.0 (Phantom Blade Zero now has a Proper
-release), so you do not need any `XCR0` setup or `artitux_kmod` unless you want
-per-process UMIP handling or are running an older VBS 2.0 release.
+Rayman Origins Enhanced Edition is a VBS 2.0 release, so it needs the `XCR0`
+setup below. Apart from the older Phantom Blade Zero build, the other confirmed
+titles use VBS 1.9 and do not need it.
 
 Artitux selects VBS 1.9 or VBS 2.0 mode by itself. VBS 2.0 releases need the
 CPU state XCR0 to be `0x7`. The `XCR0` line in `artitux --check` shows whether

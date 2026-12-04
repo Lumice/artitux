@@ -628,6 +628,53 @@ fn apply_cpuid_output(registers: &mut [greg_t; 23], output: CpuidOutput) {
         CpuidOutput::ArtifactReady => registers[libc::REG_RAX as usize] = 1,
     }
     registers[libc::REG_RIP as usize] = registers[libc::REG_RIP as usize].wrapping_add(2);
+    deliver_pending_single_step(registers);
+}
+
+const TRAP_FLAG: greg_t = 0x100;
+/// The 64-bit user code selector. Compat-mode (WoW64) code cannot run the
+/// 64-bit trampoline, so it keeps the plain `rip + 2` return.
+const USER_CS_64: greg_t = 0x33;
+/// Below the 128-byte SysV red zone, so Unix-side code that set TF itself
+/// keeps its red zone. Windows code has none, and signal frames already
+/// overwrite this area.
+const SINGLE_STEP_SLOT: u64 = 136;
+
+// One `jmp` through a slot below RSP. Under TF it is the single instruction
+// that executes before #DB, so the trap is reported at the slot's target
+// with every register as the emulated CPUID left it.
+core::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl artitux_single_step_jump",
+    ".hidden artitux_single_step_jump",
+    "artitux_single_step_jump:",
+    "    jmp qword ptr [rsp - 136]",
+);
+
+unsafe extern "C" {
+    fn artitux_single_step_jump();
+}
+
+/// Hardware reports TF's #DB right after the CPUID. Returning straight to
+/// `rip + 2` would run one more instruction first, so route through the jump.
+/// If the slot cannot be written (a guard page), keep the `rip + 2` return.
+fn deliver_pending_single_step(registers: &mut [greg_t; 23]) {
+    if registers[libc::REG_EFL as usize] & TRAP_FLAG == 0
+        || registers[libc::REG_CSGSFS as usize] & 0xffff != USER_CS_64
+    {
+        return;
+    }
+    let target = registers[libc::REG_RIP as usize] as u64;
+    let slot = (registers[libc::REG_RSP as usize] as u64).wrapping_sub(SINGLE_STEP_SLOT);
+    if !crate::procmem::write_u64(slot, target) {
+        return;
+    }
+    registers[libc::REG_RIP as usize] = artitux_single_step_jump as *const () as usize as greg_t;
+    #[cfg(all(feature = "debug", feature = "artifact"))]
+    unsafe {
+        debug_log_hex(c"cpuid single-step redirected to RIP=".as_ptr(), target);
+    }
 }
 
 #[unsafe(no_mangle)]

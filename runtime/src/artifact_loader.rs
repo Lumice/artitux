@@ -20,6 +20,14 @@
 //!    If Artifact also copied the PEB, Wine's original process PEB must point
 //!    at the adopted loader data: process-information queries still return it.
 //!
+//! 4. Artifact can replace `PEB->Ldr` again later, while it initializes a
+//!    protected module (Hello Kitty's GameAssembly.dll). Wine's next walk then
+//!    starts at the new head and never returns to it: a new thread's
+//!    DLL_THREAD_ATTACH loop re-runs every module's TLS callbacks forever,
+//!    holding the loader lock. kernelbase's `NtCreateThreadEx` import is
+//!    hooked to adopt such a copy, under the loader lock, before each thread
+//!    is created.
+//!
 //! Any failure terminates the process with a message before Wine can walk an
 //! incoherent list.
 #![cfg_attr(test, allow(dead_code))]
@@ -41,6 +49,12 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 
 static CANONICAL_LDR: AtomicUsize = AtomicUsize::new(0);
 static CANONICAL_PEB: AtomicUsize = AtomicUsize::new(0);
+/// The loader data Wine walks since the last adoption; zero until Artifact's
+/// DllMain returned.
+static ADOPTED_LDR: AtomicUsize = AtomicUsize::new(0);
+static REAL_CREATE_THREAD: AtomicUsize = AtomicUsize::new(0);
+static ENTER_SECTION: AtomicUsize = AtomicUsize::new(0);
+static LEAVE_SECTION: AtomicUsize = AtomicUsize::new(0);
 static ARTIFACT_ENTRY: AtomicUsize = AtomicUsize::new(0);
 static REAL_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
@@ -203,6 +217,12 @@ static CANONICAL_SNAPSHOT: CanonicalSnapshot =
         lens: [0; 3],
     }));
 static SNAPSHOT_VALID: AtomicBool = AtomicBool::new(false);
+/// Wine's nodes at a late adoption, written only under the loader lock.
+static LATE_SNAPSHOT: CanonicalSnapshot =
+    CanonicalSnapshot(core::cell::UnsafeCell::new(SnapshotData {
+        nodes: [[0; MAX_LIST_NODES]; 3],
+        lens: [0; 3],
+    }));
 
 fn early_boundary() {
     let _errno = Errno::save();
@@ -254,6 +274,10 @@ fn early_boundary() {
     ];
     if modules.contains(&0) || !crate::peb_heaps::install(ntdll, &modules) {
         fatal(b"artitux: PEB.ProcessHeaps could not be made live\n");
+    }
+    if !install_thread_hook(ntdll, modules[1]) {
+        // Only a late PEB->Ldr swap needs the hook; most games run without it.
+        note(c"kernelbase NtCreateThreadEx import not hooked; late Ldr swaps are not adopted");
     }
     let real = peek(entry + ENTRY_ENTRY_POINT).unwrap_or(0);
     if real == 0 {
@@ -491,7 +515,175 @@ unsafe extern "win64" fn after_entry() {
     if !publish_process_ldr(CANONICAL_PEB.load(Ordering::Acquire), canonical, public) {
         fatal(b"artitux: original process PEB loader data could not be updated\n");
     }
+    ADOPTED_LDR.store(public, Ordering::Release);
     note(c"Artifact loader data adopted");
+}
+
+type CreateThread = unsafe extern "win64" fn(
+    *mut usize,
+    u32,
+    *mut c_void,
+    usize,
+    usize,
+    usize,
+    u32,
+    usize,
+    usize,
+    usize,
+    usize,
+) -> i32;
+type Section = unsafe extern "win64" fn(usize) -> i32;
+
+/// Point kernelbase's `ntdll!NtCreateThreadEx` import at `create_thread_hook`.
+/// Every `CreateThread`/`CreateRemoteThreadEx` goes through it.
+fn install_thread_hook(ntdll: usize, kernelbase: usize) -> bool {
+    let find = |name: &[u8]| crate::resolver::export(ntdll, b"ntdll.dll\0", name);
+    let (Some(real), Some(enter), Some(leave), Some(protect)) = (
+        find(b"NtCreateThreadEx\0"),
+        find(b"RtlEnterCriticalSection\0"),
+        find(b"RtlLeaveCriticalSection\0"),
+        find(b"NtProtectVirtualMemory\0"),
+    ) else {
+        return false;
+    };
+    let Some(slot) = crate::resolver::import_slot(kernelbase, b"ntdll.dll", b"NtCreateThreadEx\0")
+    else {
+        return false;
+    };
+    if peek(slot) != Some(real) {
+        return false;
+    }
+    REAL_CREATE_THREAD.store(real, Ordering::Release);
+    ENTER_SECTION.store(enter, Ordering::Release);
+    LEAVE_SECTION.store(leave, Ordering::Release);
+    let protect = unsafe { core::mem::transmute::<usize, crate::peb_heaps::Protect>(protect) };
+    let hook = create_thread_hook as *const () as usize;
+    unsafe { crate::peb_heaps::write_slot(protect, slot, hook) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn create_thread_hook(
+    handle: *mut usize,
+    access: u32,
+    attributes: *mut c_void,
+    process: usize,
+    start: usize,
+    argument: usize,
+    flags: u32,
+    zero_bits: usize,
+    stack_size: usize,
+    maximum_stack_size: usize,
+    attribute_list: usize,
+) -> i32 {
+    adopt_late_copy();
+    let real = REAL_CREATE_THREAD.load(Ordering::Acquire);
+    let real = unsafe { core::mem::transmute::<usize, CreateThread>(real) };
+    unsafe {
+        real(
+            handle,
+            access,
+            attributes,
+            process,
+            start,
+            argument,
+            flags,
+            zero_bits,
+            stack_size,
+            maximum_stack_size,
+            attribute_list,
+        )
+    }
+}
+
+/// Lock-free read of a PEB field. Both PEBs stay mapped for the process
+/// lifetime; no Linux syscall, so the dispatch selector can stay at BLOCK.
+fn peb_word(peb: usize, offset: usize) -> usize {
+    if peb == 0 {
+        return 0;
+    }
+    unsafe { core::ptr::read_volatile((peb + offset) as *const usize) }
+}
+
+/// `PEB->Ldr` that differs from the adopted one, from this thread's PEB or
+/// from Wine's original process PEB (new threads start on the latter).
+fn late_candidate(adopted: usize) -> Option<usize> {
+    let mut current: usize;
+    unsafe { core::arch::asm!("mov {p}, qword ptr gs:[0x60]", p = out(reg) current) };
+    [current, CANONICAL_PEB.load(Ordering::Acquire)]
+        .into_iter()
+        .map(|peb| peb_word(peb, 0x18))
+        .find(|&ldr| ldr != 0 && ldr != adopted)
+}
+
+/// Adopt a `PEB->Ldr` copy Artifact made after the last adoption. The
+/// copy's neighbours still link back to the previously adopted head; relink
+/// them to the copy exactly as `after_entry` does. The check makes no
+/// syscall. The loader lock is taken and released with the dispatch selector
+/// untouched, since a contended wait or wake goes through ntdll stubs; only
+/// the adoption body, under the lock, runs with Linux syscalls allowed.
+///
+/// Limit: only thread creation through kernelbase triggers this. A loader
+/// walk between a late swap and the next thread creation is not covered.
+fn adopt_late_copy() {
+    let adopted = ADOPTED_LDR.load(Ordering::Acquire);
+    if adopted == 0 || late_candidate(adopted).is_none() {
+        return;
+    }
+    let lock = peb_word(CANONICAL_PEB.load(Ordering::Acquire), 0x110);
+    if lock == 0 {
+        return;
+    }
+    let enter =
+        unsafe { core::mem::transmute::<usize, Section>(ENTER_SECTION.load(Ordering::Acquire)) };
+    let leave =
+        unsafe { core::mem::transmute::<usize, Section>(LEAVE_SECTION.load(Ordering::Acquire)) };
+    unsafe { enter(lock) };
+    let adopted = ADOPTED_LDR.load(Ordering::Acquire);
+    if let Some(public) = late_candidate(adopted) {
+        let _errno = Errno::save();
+        let _dispatch = unsafe { crate::artifact::wine_dispatch_guard() };
+        adopt_late_locked(adopted, public);
+    }
+    unsafe { leave(lock) };
+}
+
+/// Under the loader lock, with Linux syscalls allowed.
+fn adopt_late_locked(adopted: usize, public: usize) {
+    // Re-snapshot Wine's nodes from the adopted head: its ring is intact
+    // while only the copy's neighbours are stale, and modules may have come
+    // and gone since DllMain. Fall back to the DllMain snapshot if Artifact
+    // already extended the copy's tail.
+    // SAFETY: the loader lock serializes every writer of this buffer.
+    let late = unsafe { &mut *LATE_SNAPSHOT.0.get() };
+    let mut fresh = true;
+    for (idx, head) in HEADS.iter().enumerate() {
+        match snapshot_head(adopted + head, &mut late.nodes[idx]) {
+            Some(len) => late.lens[idx] = len,
+            None => fresh = false,
+        }
+    }
+    // SAFETY: published once by `before_entry` and never mutated afterward.
+    let data = if fresh {
+        &*late
+    } else {
+        unsafe { &*CANONICAL_SNAPSHOT.0.get() }
+    };
+    let expected = [
+        &data.nodes[0][..data.lens[0]],
+        &data.nodes[1][..data.lens[1]],
+        &data.nodes[2][..data.lens[2]],
+    ];
+    if !plausible_ldr(public) || !unsafe { adopt_heads(adopted, public, &expected) } {
+        fatal(b"artitux: late Artifact loader data could not be adopted\n");
+    }
+    tag_public_only_entries(public, &expected);
+    if !publish_process_ldr(CANONICAL_PEB.load(Ordering::Acquire), adopted, public) {
+        fatal(b"artitux: original process PEB loader data could not be updated\n");
+    }
+    // A PEB copy this thread runs on must not keep walking the old head.
+    let _ = publish_process_ldr(current_peb(), adopted, public);
+    ADOPTED_LDR.store(public, Ordering::Release);
+    note(c"Artifact late loader data adopted");
 }
 
 fn tag_head_entries(
@@ -1043,6 +1235,76 @@ mod tests {
         before_mprotect(imports as usize, PAGE, libc::PROT_READ);
         assert_eq!(SLOT.load(Ordering::Acquire), base + 0x1200);
         assert_eq!(unsafe { libc::munmap(mapping, image.len()) }, 0);
+    }
+
+    #[test]
+    fn later_copies_are_adopted_from_the_previously_adopted_head() {
+        // Wine's data is kept at DllMain, then Artifact byte-copies the heads
+        // twice more (Hello Kitty). Each copy is adopted from the last one.
+        let mut m = Mem::new();
+        let (canonical, first, second) = (m.addr(0), m.addr(32), m.addr(64));
+        let (a, b) = (m.addr(128), m.addr(160));
+        m.set_addr(canonical + 0x10, a, b);
+        m.set_addr(a, b, canonical + 0x10);
+        m.set_addr(b, canonical + 0x10, a);
+        for offset in [0x20, 0x30] {
+            m.set_addr(canonical + offset, canonical + offset, canonical + offset);
+        }
+        let expected: [&[usize]; 3] = [&[a, b], &[], &[]];
+        for (old, copy) in [(canonical, first), (first, second)] {
+            for offset in HEADS {
+                let (flink, blink) = (peek(old + offset).unwrap(), peek(old + offset + 8).unwrap());
+                m.set_addr(copy + offset, flink, blink);
+            }
+            assert!(unsafe { adopt_heads(old, copy, &expected) });
+            let mut nodes = [0; MAX_LIST_NODES];
+            assert_eq!(snapshot_head(copy + 0x10, &mut nodes), Some(2));
+            assert_eq!(&nodes[..2], &[a, b]);
+            for offset in [0x20, 0x30] {
+                assert_eq!(snapshot_head(copy + offset, &mut nodes), Some(0));
+            }
+            // The previous head is stranded: a walk from it never returns.
+            assert_eq!(snapshot_head(old + 0x10, &mut nodes), None);
+        }
+    }
+
+    #[test]
+    fn late_copy_is_adopted_after_a_module_was_appended_and_resnapshotted() {
+        // After the first adoption Wine appends a module through the adopted
+        // head; Artifact then copies the heads again. A fresh snapshot of the
+        // adopted ring includes the new module and the copy is adopted.
+        let mut m = Mem::new();
+        let (first, second) = (m.addr(0), m.addr(32));
+        let (a, b, c) = (m.addr(128), m.addr(160), m.addr(192));
+        let head = first + 0x10;
+        m.set_addr(head, a, c);
+        m.set_addr(a, b, head);
+        m.set_addr(b, c, a);
+        m.set_addr(c, head, b);
+        for offset in [0x20, 0x30] {
+            m.set_addr(first + offset, first + offset, first + offset);
+        }
+        for offset in HEADS {
+            let (flink, blink) = (
+                peek(first + offset).unwrap(),
+                peek(first + offset + 8).unwrap(),
+            );
+            m.set_addr(second + offset, flink, blink);
+        }
+        let mut fresh = [[0; MAX_LIST_NODES]; 3];
+        let lens: Vec<usize> = HEADS
+            .iter()
+            .zip(fresh.iter_mut())
+            .map(|(offset, out)| snapshot_head(first + offset, out).unwrap())
+            .collect();
+        assert_eq!(lens, [3, 0, 0]);
+        let expected = [&fresh[0][..3], &fresh[1][..0], &fresh[2][..0]];
+        // The DllMain snapshot alone would miss `c` but still match in order.
+        assert!(unsafe { adopt_heads(first, second, &expected) });
+        let mut nodes = [0; MAX_LIST_NODES];
+        assert_eq!(snapshot_head(second + 0x10, &mut nodes), Some(3));
+        assert_eq!(&nodes[..3], &[a, b, c]);
+        assert_eq!(snapshot_head(head, &mut nodes), None);
     }
 
     #[test]

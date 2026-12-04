@@ -1,6 +1,6 @@
 [package]
 name = "artitux-runtime"
-version = "1.1.3"
+version = "1.1.4"
 edition = "2024"
 rust-version.workspace = true
 description = "Linux x86_64 preload runtime for Artitux"

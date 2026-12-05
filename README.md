@@ -84,6 +84,18 @@ your system is ready. You can either install the included
 games while keeping AVX-512 enabled for everything else, or use a `clearcpuid`
 kernel parameter. See [docs/vbs-2.0.md](docs/vbs-2.0.md) for setup steps.
 
+## 16 CPUs
+
+Artifact always tells the game it has 16 CPUs, and its token accepts no other
+count. Some games break when Wine sees a different number (Planet Zoo 2 hangs
+at startup), so Artitux shows Wine exactly 16: the first 16 on larger CPUs, and
+your threads repeated on smaller ones.
+
+Other games, such as Assassin's Creed Black Flag, work with more. To give a game
+all of your CPUs, add `ARTITUX_CPU_CAP=0` before the wrapper in its launch
+options. If the game then hangs or shows a white screen, remove it again. See
+[docs/configuration.md](docs/configuration.md#set-automatically).
+
 ## Troubleshooting
 
 - Run `~/.local/bin/artitux --check` first, especially after a reboot.

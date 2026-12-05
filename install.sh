@@ -208,6 +208,8 @@ check() {
     fi
     if [ -n "${WINE_CPU_TOPOLOGY-}" ]; then
         report CPUs info "$cpus available; WINE_CPU_TOPOLOGY is set, so Artitux uses that value"
+    elif [ "${ARTITUX_CPU_CAP-}" = 0 ]; then
+        report CPUs info "$cpus available; ARTITUX_CPU_CAP=0, so Wine sees all of them"
     elif [ "$cpus" != unknown ] && [ "$cpus" -gt 16 ]; then
         report CPUs info "$cpus available; Artitux limits Wine to the first 16"
     elif [ "$cpus" != unknown ] && [ "$cpus" -gt 0 ] && [ "$cpus" -lt 16 ]; then

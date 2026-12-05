@@ -11,6 +11,7 @@ Set these variables before the wrapper in the launch options, for example
 | `ARTITUX_DEBUG=1` | Turns on diagnostics |
 | `ARTITUX_LOG=/absolute/path.log` | Writes diagnostics to this file when `ARTITUX_DEBUG=1` is set |
 | `ARTITUX_STEAM_IDS=0` | Turns off the [Steam app ID](#steam-app-id) handling |
+| `ARTITUX_CPU_CAP=0` | Shows Wine all of your CPUs instead of exactly 16. See [Set automatically](#set-automatically) |
 | `ARTITUX_WIN32U_FREE_GUARD=1` | Guards against a duplicate `free` in `win32u` |
 | `ARTITUX_RESOLVER_BRIDGE=0` | Diagnosis only. Artifact games need the bridge |
 | `ARTITUX_SYSCALL_LEAK_TRAP=0` | Diagnosis only. Turns off the guard against Windows syscalls that slip past Wine's syscall dispatch |
@@ -25,6 +26,11 @@ CPUs with fewer than 16 threads (such as the Steam Deck) it repeats the
 available threads. Without this, Planet Zoo 2 stops at startup on larger CPUs,
 and Rayman Legends Retold shows "Initialization error 5" on smaller ones. Your
 own `WINE_CPU_TOPOLOGY` value takes precedence.
+
+Not every game needs this. Assassin's Creed Black Flag, for example, runs fine
+when Wine sees more CPUs than Artifact reports. To give such a game all of
+your CPUs, set `ARTITUX_CPU_CAP=0` in its launch options. If the game then
+stops at startup or shows a white screen, remove it again.
 
 ## Steam app ID
 

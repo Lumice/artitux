@@ -187,11 +187,17 @@ fn game_executable_argument(argc: c_int, argv: *const *const c_char) -> Option<*
 }
 
 /// Gives Wine Artifact's processor count (capped on larger hosts, repeated on
-/// smaller ones) unless the user already chose a `WINE_CPU_TOPOLOGY` (see
-/// `ARTIFACT_MAX_CPUS`).
+/// smaller ones) unless the user already chose a `WINE_CPU_TOPOLOGY` or set
+/// `ARTITUX_CPU_CAP=0` (see `ARTIFACT_MAX_CPUS`). Games that never make a
+/// processor-count-sized Wine request (Assassin's Creed Black Flag) run with
+/// the host count; others (Planet Zoo 2) stop at startup.
 unsafe fn cap_cpu_topology() {
     let value = unsafe { libc::getenv(c"WINE_CPU_TOPOLOGY".as_ptr()) };
     if !value.is_null() && unsafe { value.read() } != 0 {
+        return;
+    }
+    let cap = unsafe { libc::getenv(c"ARTITUX_CPU_CAP".as_ptr()) };
+    if !cap.is_null() && unsafe { CStr::from_ptr(cap) }.to_bytes() == b"0" {
         return;
     }
     let mut set: libc::cpu_set_t = unsafe { core::mem::zeroed() };

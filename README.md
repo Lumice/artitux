@@ -63,7 +63,11 @@ VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
     usually have it. Load `umip_patch`, or install the optional
     [artitux_kmod](kmod/README.md) module if you want per-process UMIP handling
     (it also handles per-process `XCR0 = 0x7` for VBS 2.0). The `clearcpuid=514`
-    kernel parameter is not tested yet.
+    kernel parameter also works for VBS 1.9 games and needs no module, so it
+    suits Secure Boot systems that cannot enroll a custom key (tested with
+    Rayman Legends Retold). It turns UMIP off for the whole system, so any
+    program can read the kernel's GDT and IDT addresses. It does not set
+    `XCR0`, so VBS 2.0 games still need the setup in [VBS 2.0](#vbs-20).
   - **CPUID faulting**: AMD AM4 CPUs up to the Ryzen 5000 series and the Steam
     Deck need the `cpuid_fault_emulation` DKMS module (not included). It needs
     the kernel headers and AMD virtualization enabled in the firmware.

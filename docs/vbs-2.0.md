@@ -76,8 +76,13 @@ normally with `modprobe -r artitux_kmod` when no tracked games are running.
    is a VBS 2.0 release (or when `ARTITUX_XCR0=1` / `ARTITUX_VBS20=1` is set).
 
 > [!WARNING]
-> Do not use per-process `XCR0 = 0x7` on a distribution whose Wine or system
-> libraries are built for x86-64-v4 or znver4 (AVX-512 required).
+> VBS 2.0 does not work on a distribution whose system packages are built for
+> x86-64-v4 or znver4, such as the CachyOS `znver4` and `v4` repositories.
+> Those packages use AVX-512, so with `XCR0 = 0x7` the launch crashes with
+> `SIGILL` before Wine starts and leaves no logs. `artitux --check` tests this
+> and reports it on the `XCR0` line. Option 2 does not help either: turning
+> AVX-512 off for the whole system breaks those packages everywhere. Switch to
+> x86-64-v3 (or generic) packages to run VBS 2.0 games.
 
 ## Option 2: Set `XCR0` to `0x7` with a kernel parameter
 

@@ -64,6 +64,15 @@ printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
 check_status
 grep -Eq '^  UMIP +ok ' "$work/status"
 grep -Eq '^  XCR0 +ok ' "$work/status"
+# Host programs that die with SIGILL under XCR0 = 0x7 (x86-64-v4/znver4 builds).
+mkdir "$work/sigill"
+printf '#!/bin/sh\nkill -ILL $$\n' > "$work/sigill/bash"
+chmod +x "$work/sigill/bash"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status PATH="$work/sigill:$PATH"
+grep -Eq '^  XCR0 +info +bash crashes \(SIGILL\)' "$work/status"
+test "$(cat "$work/device")" = xcr0
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
 check_status ARTITUX_UMIP=0 ARTITUX_XCR0=0
 grep -Eq '^  UMIP +FAIL ' "$work/status"
 grep -Eq '^  XCR0 +info ' "$work/status"

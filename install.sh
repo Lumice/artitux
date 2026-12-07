@@ -146,6 +146,37 @@ check() {
     # the shell, but clearcpuid also removes the matching flags, so the flags
     # show which state components the kernel enabled. Only VBS 2.0 needs this,
     # so it is never a failure.
+    # Per-process XCR0 = 0x7 also applies to the programs Steam and umu run
+    # before Wine (bash, python3). On a system built for x86-64-v4 or znver4
+    # they use AVX-512 and die with SIGILL. Arm a throwaway child the way the
+    # launcher does and run them. Prints the program that crashed, "unknown"
+    # if the child could not be armed, or nothing.
+    xcr0_probe() {
+        for probe in bash python3; do
+            command -v "$probe" >/dev/null 2>&1 || continue
+            case "$probe" in
+                bash) set -- bash -c '/bin/true && /bin/true' ;;
+                python3) set -- python3 -c 'import json, subprocess' ;;
+            esac
+            probe_preload=
+            if [ -r "$lib" ]; then probe_preload=$lib; fi
+            probe_status=0
+            (
+                LD_PRELOAD="$probe_preload" sh -c '
+                    ulimit -c 0 2>/dev/null || :
+                    [ -n "$LD_PRELOAD" ] || unset LD_PRELOAD
+                    echo xcr0 >/dev/artitux 2>/dev/null || exit 125
+                    exec "$@"
+                ' sh "$@" </dev/null >/dev/null 2>&1
+                exit $?
+            ) 2>/dev/null || probe_status=$?
+            case "$probe_status" in
+                125) echo unknown; return 0 ;;
+                132) echo "$probe"; return 0 ;; # 128 + SIGILL
+            esac
+        done
+    }
+
     if [ -z "$flags" ]; then
         report XCR0 unknown "cannot read the CPU flags from /proc/cpuinfo"
     elif ! has_flag avx; then
@@ -163,7 +194,12 @@ check() {
             elif [ "${ARTITUX_XCR0:-${ARTITUX_VBS20:-1}}" = 0 ]; then
                 report XCR0 info "host XCR0 differs from 0x7; per-process arming is disabled"
             elif kmod_has xcr0_hook=1 && [ -w /dev/artitux ]; then
-                report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod"
+                crashed=$(xcr0_probe)
+                case "$crashed" in
+                    "") report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod" ;;
+                    unknown) report XCR0 unknown "could not arm a test process through /dev/artitux" ;;
+                    *) report XCR0 info "$crashed crashes (SIGILL) with XCR0 = 0x7; system packages likely need AVX-512 (x86-64-v4 or znver4), so VBS 2.0 cannot run (see docs/vbs-2.0.md)" ;;
+                esac
             elif kmod_has xcr0_hook=0 || [ ! -w /dev/artitux ]; then
                 report XCR0 info "per-process XCR0 is unavailable (see docs/vbs-2.0.md)"
             else

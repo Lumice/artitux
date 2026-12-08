@@ -7,6 +7,8 @@ Set these variables before the wrapper in the launch options, for example
 | --- | --- |
 | `ARTITUX_VBS20=1` or `0` | Forces VBS 2.0 or VBS 1.9 mode instead of the automatic choice. See [vbs-2.0.md](vbs-2.0.md) |
 | `ARTITUX_XCR0=1` or `0` | Forces or disables per-process `XCR0 = 0x7` via `artitux_kmod` (`/dev/artitux`) |
+| `ARTITUX_SYSROOT=0` or a path | Turns off, or moves, the generic library set from `artitux --sysroot` for VBS 2.0 games on AVX-512-built systems. See [vbs-2.0.md](vbs-2.0.md#systems-built-for-avx-512-cachyos-znver4-and-v4) |
+| `ARTITUX_SYSROOT_MIRROR=URL` | Arch Linux mirror for `artitux --sysroot` (default `https://geo.mirror.pkgbuild.com`) |
 | `ARTITUX_UMIP=0` | Disables per-process UMIP arming via `artitux_kmod` (`/dev/artitux`) |
 | `ARTITUX_DEBUG=1` | Turns on diagnostics |
 | `ARTITUX_LOG=/absolute/path.log` | Writes diagnostics to this file when `ARTITUX_DEBUG=1` is set |

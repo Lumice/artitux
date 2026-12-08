@@ -72,6 +72,30 @@ printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
 check_status PATH="$work/sigill:$PATH"
 grep -Eq '^  XCR0 +info +bash crashes \(SIGILL\)' "$work/status"
 test "$(cat "$work/device")" = xcr0
+# With a sysroot the same host reports ready, unless NVIDIA changed since.
+mkdir -p "$work/sysroot"
+printf 'built=test\nnvidia=\n' > "$work/sysroot/.artitux-sysroot"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status PATH="$work/sigill:$PATH" ARTITUX_SYSROOT="$work/sysroot"
+grep -Eq '^  XCR0 +ok +.*generic libraries' "$work/status"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status PATH="$work/sigill:$PATH" ARTITUX_SYSROOT=0
+grep -Eq "^  XCR0 +info +.*'artitux --sysroot'" "$work/status"
+
+# A VBS 2.0 launch with a sysroot arms only UMIP here, hands the sysroot to
+# pressure-vessel, asks Artitux.so to arm XCR0 in the container, and drops
+# host preloads.
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+late=$(env -u WINEPREFIX -u ARTITUX_UMIP -u ARTITUX_VBS20 ARTITUX_XCR0=1 \
+    ARTITUX_SYSROOT="$work/sysroot" LD_PRELOAD="/usr/lib/libhost.so:$work/keep.so" \
+    sh "$work/check" sh -c 'printf "%s|%s|%s" "$PRESSURE_VESSEL_GRAPHICS_PROVIDER" "$ARTITUX_XCR0_LATE" "$LD_PRELOAD"' 2>/dev/null)
+test "$late" = "$work/sysroot|1|$installed:$work/keep.so"
+test "$(cat "$work/device")" = umip
+# Without a sysroot the launcher keeps arming XCR0 itself.
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+env -u WINEPREFIX -u ARTITUX_UMIP -u ARTITUX_VBS20 ARTITUX_XCR0=1 ARTITUX_SYSROOT=0 \
+    sh "$work/check" /bin/true
+test "$(cat "$work/device")" = "umip xcr0"
 printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
 check_status ARTITUX_UMIP=0 ARTITUX_XCR0=0
 grep -Eq '^  UMIP +FAIL ' "$work/status"

@@ -87,6 +87,118 @@ EOF
     printf "version='%s'\n" "$VERSION"
     cat <<'EOF'
 
+# A private sysroot of generic Arch Linux libraries (glibc, Mesa, Vulkan
+# loader, and the host NVIDIA driver files). VBS 2.0 needs real XCR0 = 0x7,
+# which turns off AVX-512. On hosts whose packages are built for x86-64-v4 or
+# znver4 those packages crash then, so the Steam Linux Runtime container
+# takes its graphics stack from this sysroot instead (pressure-vessel's
+# graphics provider), and Artitux.so arms XCR0 only inside the container.
+# ARTITUX_SYSROOT=0 disables it; ARTITUX_SYSROOT=PATH selects another one.
+sysroot=${ARTITUX_SYSROOT:-${lib%/*}/sysroot}
+sysroot_ready() {
+    [ "${ARTITUX_SYSROOT-}" != 0 ] && [ -f "$sysroot/.artitux-sysroot" ]
+}
+# Prints the NVIDIA driver version the sysroot was built for when the loaded
+# kernel driver differs; the copied user-space files must match it.
+sysroot_stale_nvidia() {
+    loaded=$(cat /sys/module/nvidia/version 2>/dev/null) || return 0
+    built=$(sed -n 's/^nvidia=//p' "$sysroot/.artitux-sysroot" 2>/dev/null) || built=
+    if [ "$loaded" != "$built" ]; then
+        echo "${built:-none} (loaded: $loaded)"
+    fi
+}
+
+build_sysroot() {
+    for tool in pacman pacman-key unshare ldconfig bsdtar; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "artitux: --sysroot needs $tool (Arch Linux or CachyOS)" >&2
+            return 1
+        fi
+    done
+    if [ ! -r /usr/share/pacman/keyrings/archlinux.gpg ]; then
+        echo "artitux: --sysroot needs the archlinux-keyring package" >&2
+        return 1
+    fi
+    case "$sysroot" in
+        /*) ;;
+        *) echo "artitux: ARTITUX_SYSROOT must be an absolute path" >&2; return 1 ;;
+    esac
+    mirror=${ARTITUX_SYSROOT_MIRROR:-https://geo.mirror.pkgbuild.com}
+    work="$sysroot.build"
+    rm -rf "$work"
+    mkdir -p "$work/db" "$work/cache" "$work/gnupg" "$work/root"
+    {
+        printf '[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\nDisableSandbox\n'
+        for repo in core extra multilib; do
+            printf '[%s]\nServer = %s/$repo/os/$arch\n' "$repo" "$mirror"
+        done
+    } >"$work/pacman.conf"
+    packages="glibc gcc-libs libglvnd mesa vulkan-icd-loader vulkan-radeon vulkan-intel vulkan-swrast"
+    packages="$packages lib32-glibc lib32-gcc-libs lib32-libglvnd lib32-mesa lib32-vulkan-icd-loader"
+    packages="$packages lib32-vulkan-radeon lib32-vulkan-intel lib32-vulkan-swrast"
+    echo "artitux: downloading generic Arch packages into $work"
+    # As root in a user namespace: pacman verifies every package signature
+    # against archlinux-keyring, and bsdtar unpacks without owner changes.
+    # shellcheck disable=SC2086
+    if ! unshare -r sh -c '
+        set -e
+        work=$1
+        shift
+        pacman-key --gpgdir "$work/gnupg" --init >/dev/null 2>&1
+        pacman-key --gpgdir "$work/gnupg" --populate archlinux >/dev/null 2>&1
+        pacman --config "$work/pacman.conf" --dbpath "$work/db" \
+            --gpgdir "$work/gnupg" --cachedir "$work/cache" --logfile /dev/null \
+            --noconfirm --noprogressbar -Syw "$@" >"$work/pacman.log" 2>&1
+        gpgconf --homedir "$work/gnupg" --kill all >/dev/null 2>&1 || :
+        for package in "$work"/cache/*.pkg.tar.zst; do
+            bsdtar -xf "$package" -C "$work/root" --no-same-owner \
+                --exclude .PKGINFO --exclude .BUILDINFO --exclude .MTREE \
+                --exclude .INSTALL --exclude .CHANGELOG
+        done
+        ldconfig -r "$work/root"
+    ' sh "$work" $packages; then
+        echo "artitux: building the sysroot failed; see $work/pacman.log" >&2
+        return 1
+    fi
+
+    # NVIDIA's user-space driver must match the loaded kernel module, so copy
+    # the host's files (NVIDIA's own binaries, not built for x86-64-v4).
+    nvidia=
+    if [ -r /sys/module/nvidia/version ]; then
+        nvidia=$(cat /sys/module/nvidia/version)
+        files=$(pacman -Qlq nvidia-utils lib32-nvidia-utils 2>/dev/null) || :
+        if [ -z "$files" ]; then
+            echo "artitux: NVIDIA driver loaded but nvidia-utils is not installed; skipping its files" >&2
+            nvidia=
+        fi
+        old_ifs=$IFS
+        IFS='
+'
+        for file in $files; do
+            case "$file" in
+                /usr/lib/*|/usr/lib32/*|/usr/share/vulkan/*|/usr/share/glvnd/*|/usr/share/egl/*) ;;
+                *) continue ;;
+            esac
+            case "$file" in
+                */) mkdir -p "$work/root$file" ;;
+                *) cp -P "$file" "$work/root$file" ;;
+            esac
+        done
+        IFS=$old_ifs
+    fi
+    rm -rf "$work/cache" "$work/db" "$work/gnupg"
+    {
+        echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "mirror=$mirror"
+        echo "nvidia=$nvidia"
+    } >"$work/root/.artitux-sysroot"
+    rm -rf "$sysroot.old"
+    if [ -e "$sysroot" ]; then mv "$sysroot" "$sysroot.old"; fi
+    mv "$work/root" "$sysroot"
+    rm -rf "$sysroot.old" "$work"
+    echo "artitux: sysroot ready: $sysroot ($(du -sh "$sysroot" | cut -f1))"
+}
+
 check() {
     failed=0
     flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || true)"
@@ -198,7 +310,17 @@ check() {
                 case "$crashed" in
                     "") report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod" ;;
                     unknown) report XCR0 unknown "could not arm a test process through /dev/artitux" ;;
-                    *) report XCR0 info "$crashed crashes (SIGILL) with XCR0 = 0x7; system packages likely need AVX-512 (x86-64-v4 or znver4), so VBS 2.0 cannot run (see docs/vbs-2.0.md)" ;;
+                    *)
+                        stale=
+                        if sysroot_ready; then stale=$(sysroot_stale_nvidia); fi
+                        if ! sysroot_ready; then
+                            report XCR0 info "$crashed crashes (SIGILL) with XCR0 = 0x7; system packages need AVX-512 (x86-64-v4 or znver4). Run 'artitux --sysroot' for VBS 2.0 (see docs/vbs-2.0.md)"
+                        elif [ -n "$stale" ]; then
+                            report XCR0 info "sysroot was built for NVIDIA $stale; run 'artitux --sysroot' again"
+                        else
+                            report XCR0 ok "0x7 per-process for VBS 2.0, with generic libraries from $sysroot"
+                        fi
+                        ;;
                 esac
             elif kmod_has xcr0_hook=0 || [ ! -w /dev/artitux ]; then
                 report XCR0 info "per-process XCR0 is unavailable (see docs/vbs-2.0.md)"
@@ -258,7 +380,7 @@ check() {
 }
 
 case "${1-}" in
-    --version|--check)
+    --version|--check|--sysroot)
         if [ "$#" -ne 1 ]; then
             echo "artitux: $1 does not accept additional arguments" >&2
             exit 2
@@ -267,6 +389,10 @@ case "${1-}" in
             echo "artitux $version"
             echo "library: $lib"
             exit 0
+        fi
+        if [ "$1" = --sysroot ]; then
+            build_sysroot && exit 0
+            exit 1
         fi
         check && exit 0
         exit 1
@@ -417,6 +543,39 @@ arm_kmod() {
             esac
             ;;
     esac
+
+    # With a sysroot, leave XCR0 alone here: host programs (Steam's scripts,
+    # umu, pressure-vessel) may be built for AVX-512. The container takes
+    # its libraries from the sysroot and Artitux.so arms XCR0 there.
+    if [ "$want_xcr0" = 1 ] && sysroot_ready; then
+        want_xcr0=0
+        export PRESSURE_VESSEL_GRAPHICS_PROVIDER="$sysroot" ARTITUX_XCR0_LATE=1
+        stale=$(sysroot_stale_nvidia)
+        if [ -n "$stale" ]; then
+            echo "artitux: sysroot was built for NVIDIA $stale; run 'artitux --sysroot' again" >&2
+        fi
+        # Host libraries preloaded by path (gamemode, MangoHud) would run
+        # under XCR0 = 0x7 in the container.
+        kept=
+        old_ifs=$IFS
+        IFS=:
+        for entry in $filtered; do
+            case "$entry" in
+                /usr/*|/lib/*|/lib32/*|/lib64/*)
+                    if [ "${ARTITUX_DEBUG-}" = 1 ]; then
+                        echo "artitux: dropping host preload $entry for the sysroot" >&2
+                    fi
+                    continue
+                    ;;
+            esac
+            kept="${kept:+$kept:}$entry"
+        done
+        IFS=$old_ifs
+        filtered=$kept
+        if [ "${ARTITUX_DEBUG-}" = 1 ]; then
+            echo "artitux: VBS 2.0 with sysroot $sysroot; XCR0 is armed in the container" >&2
+        fi
+    fi
 
     req=""
     if [ "$want_umip" = 1 ]; then req="umip"; fi

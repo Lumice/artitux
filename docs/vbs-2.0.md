@@ -75,14 +75,44 @@ normally with `modprobe -r artitux_kmod` when no tracked games are running.
    `artitux` arms UMIP automatically and only arms `XCR0 = 0x7` when the game
    is a VBS 2.0 release (or when `ARTITUX_XCR0=1` / `ARTITUX_VBS20=1` is set).
 
-> [!WARNING]
-> VBS 2.0 does not work on a distribution whose system packages are built for
-> x86-64-v4 or znver4, such as the CachyOS `znver4` and `v4` repositories.
-> Those packages use AVX-512, so with `XCR0 = 0x7` the launch crashes with
-> `SIGILL` before Wine starts and leaves no logs. `artitux --check` tests this
-> and reports it on the `XCR0` line. Option 2 does not help either: turning
-> AVX-512 off for the whole system breaks those packages everywhere. Switch to
-> x86-64-v3 (or generic) packages to run VBS 2.0 games.
+### Systems built for AVX-512 (CachyOS `znver4` and `v4`)
+
+Some distributions build their packages for x86-64-v4 or znver4, for example
+the CachyOS `znver4` and `v4` repositories. Those packages use AVX-512, so they
+crash (`SIGILL`) when `XCR0` is `0x7`. Without the step below, a VBS 2.0 game
+then fails before Wine starts and leaves no logs. `artitux --check` tests for
+this on the `XCR0` line.
+
+On Arch Linux and CachyOS, build a private set of generic Arch Linux libraries
+once:
+
+```sh
+~/.local/bin/artitux --sysroot
+```
+
+It downloads about 1 GB of packages (glibc, Mesa, the Vulkan drivers, and their
+32-bit versions), checks their signatures with `archlinux-keyring`, and stores
+them in `~/.local/share/artitux/sysroot`. It needs no root rights. With an
+NVIDIA GPU it also copies your installed NVIDIA driver files, so run it again
+after every NVIDIA driver update. `artitux --check` and the launcher remind you.
+
+For a VBS 2.0 game, Artitux then gives this library set to the Steam Linux
+Runtime container (Steam and umu-based launchers such as Faugus, Lutris and
+Heroic) and turns off AVX-512 only inside the container. Steam, umu and the
+rest of your system keep AVX-512.
+
+- Select a Proton built for generic x86-64, such as Valve's Proton or
+  GE-Proton, not a build for x86-64-v4 or znver4.
+- Host libraries preloaded by path (for example from `gamemoderun`) are left
+  out for these games. MangoHud and other Vulkan layers installed in `/usr`
+  are not available to them.
+- `ARTITUX_SYSROOT=0` turns this off for one game.
+
+Option 2 does not help on these systems: turning AVX-512 off for the whole
+system breaks their packages everywhere.
+
+The idea of a private generic library set comes from
+[Pingu Launcher](https://github.com/MagicalBroccoli/Pingu-Launcher).
 
 ## Option 2: Set `XCR0` to `0x7` with a kernel parameter
 

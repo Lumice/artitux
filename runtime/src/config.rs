@@ -69,7 +69,33 @@ fn env_flag_off(name: &CStr) -> bool {
     !value.is_null() && unsafe { CStr::from_ptr(value) }.to_bytes() == b"0"
 }
 
+/// `ARTITUX_XCR0_LATE=1` (set by the launcher when it uses a sysroot): inside
+/// the pressure-vessel container, ask artitux_kmod for XCR0 = 0x7. The kmod
+/// keeps the request pending until this process execs and copies it to forked
+/// children, so this process stays as it is and everything it starts (Wine,
+/// the game) runs with XCR0 = 0x7 and the container's generic libraries. Host
+/// programs outside the container never see the request.
+fn arm_late_xcr0() {
+    let value = unsafe { libc::getenv(c"ARTITUX_XCR0_LATE".as_ptr()) };
+    if value.is_null() || unsafe { core::ffi::CStr::from_ptr(value) }.to_bytes() != b"1" {
+        return;
+    }
+    let errno = unsafe { *libc::__errno_location() };
+    if unsafe { libc::access(c"/run/pressure-vessel".as_ptr(), libc::F_OK) } == 0 {
+        let fd = unsafe { libc::open(c"/dev/artitux".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            // A process already running with XCR0 = 0x7 gets no new request.
+            unsafe {
+                libc::write(fd, b"xcr0".as_ptr().cast(), 4);
+                libc::close(fd);
+            }
+        }
+    }
+    unsafe { *libc::__errno_location() = errno };
+}
+
 unsafe extern "C" fn initialize() {
+    arm_late_xcr0();
     #[cfg(feature = "artifact")]
     {
         // Artifact builds need the resolver bridge; the launcher sets only

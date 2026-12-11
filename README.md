@@ -37,6 +37,7 @@ executable. If a game already works with LinUwUx, use LinUwUx.
 
 ## Confirmed titles
 
+- Football Manager 27 v27.0.1.2494769 (GE-Proton11-9 via Faugus)
 - Planet Zoo 2 v1.0.10
 - Anno 117: Pax Romana v3.0.1
 - Assassin's Creed Black Flag Resynced Title Update 1.0.8
@@ -70,7 +71,10 @@ VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
     `XCR0`, so VBS 2.0 games still need the setup in [VBS 2.0](#vbs-20).
   - **CPUID faulting**: AMD AM4 CPUs up to the Ryzen 5000 series and the Steam
     Deck need the `cpuid_fault_emulation` DKMS module (not included). It needs
-    the kernel headers and AMD virtualization enabled in the firmware.
+    the kernel headers and AMD virtualization enabled in the firmware. The module
+    conflicts with AMD KVM. Keep it installed with DKMS and load it on demand
+    when no VMs are using KVM. See the [CPUID Fault Emulation project](https://github.com/dnmodder/cpuid-fault-emulation)
+    for its systemd service and how to restore KVM after playing.
 
 Native 32-bit Wine processes cannot load the library and may print a
 `wrong ELF class` warning.

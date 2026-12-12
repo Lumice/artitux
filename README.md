@@ -49,6 +49,7 @@ executable. If a game already works with LinUwUx, use LinUwUx.
   Proper release)
 - Rayman Legends Retold
 - Rayman Origins Enhanced Edition (VBS 2.0)
+- South Park: The Fractured But Whole
 
 VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
 [VBS 2.0](#vbs-20).

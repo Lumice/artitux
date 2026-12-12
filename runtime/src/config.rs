@@ -1,6 +1,6 @@
 //! Startup-only runtime option selectors, with no environment reads in traps.
 #[cfg(feature = "artifact")]
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char, c_int};
 #[cfg(feature = "artifact")]
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -69,7 +69,54 @@ fn env_flag_off(name: &CStr) -> bool {
     !value.is_null() && unsafe { CStr::from_ptr(value) }.to_bytes() == b"0"
 }
 
-unsafe extern "C" fn initialize() {
+/// Proton's `#!/usr/bin/env python3` adds an exec before the interpreter.
+/// A request from env would restrict Python itself. Leave ARTITUX_XCR0_LATE
+/// set so Python queues the request for its children instead.
+///
+/// SAFETY: argv must be the argument vector supplied by glibc to the constructor.
+unsafe fn proton_env(argc: c_int, argv: *const *const c_char) -> bool {
+    if argc < 3 || argv.is_null() {
+        return false;
+    }
+    let matches = |index: usize, expected: &[u8]| {
+        // SAFETY: only the first three arguments are inspected.
+        let arg = unsafe { *argv.add(index) };
+        !arg.is_null()
+            && unsafe { CStr::from_ptr(arg) }
+                .to_bytes()
+                .rsplit(|&b| b == b'/')
+                .next()
+                == Some(expected)
+    };
+    matches(0, b"env") && matches(1, b"python3") && matches(2, b"proton")
+}
+
+/// The module keeps XCR0 requests pending until exec, including across fork.
+unsafe fn arm_late_xcr0(argc: c_int, argv: *const *const c_char) {
+    if !env_flag_set(c"ARTITUX_XCR0_LATE") {
+        return;
+    }
+    let _errno = crate::errno::Errno::save();
+    if unsafe { libc::access(c"/run/pressure-vessel".as_ptr(), libc::F_OK) } != 0
+        || unsafe { proton_env(argc, argv) }
+    {
+        return;
+    }
+    let fd = unsafe { libc::open(c"/dev/artitux".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        unsafe {
+            libc::write(fd, b"xcr0".as_ptr().cast(), 4);
+            libc::close(fd);
+        }
+    }
+}
+
+unsafe extern "C" fn initialize(
+    argc: c_int,
+    argv: *const *const c_char,
+    _envp: *const *const c_char,
+) {
+    unsafe { arm_late_xcr0(argc, argv) };
     #[cfg(feature = "artifact")]
     {
         // Artifact builds need the resolver bridge; the launcher sets only
@@ -94,4 +141,29 @@ unsafe extern "C" fn initialize() {
 
 #[used]
 #[unsafe(link_section = ".init_array.00202")]
-static INITIALIZE: unsafe extern "C" fn() = initialize;
+static INITIALIZE: unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
+    initialize;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defer<const N: usize>(args: &[&CStr; N]) -> bool {
+        let argv = args.map(CStr::as_ptr);
+        unsafe { proton_env(args.len() as c_int, argv.as_ptr()) }
+    }
+
+    #[test]
+    fn defer_only_for_protons_env_interpreter() {
+        assert!(defer(&[
+            c"/usr/bin/env",
+            c"python3",
+            c"/Proton-GE Latest/proton",
+            c"waitforexitandrun"
+        ]));
+        assert!(!defer(&[c"python3", c"/ge/proton", c"waitforexitandrun"]));
+        assert!(!defer(&[c"env", c"python3", c"/other/proton-helper"]));
+        assert!(!defer(&[c"env", c"wine", c"proton"]));
+        assert!(!defer(&[c"env", c"python3"]));
+    }
+}

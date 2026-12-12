@@ -91,6 +91,8 @@ your system is ready. You can either install the included
 [artitux_kmod](kmod/README.md) module to apply `XCR0 = 0x7` only to VBS 2.0
 games while keeping AVX-512 enabled for everything else, or use a `clearcpuid`
 kernel parameter. See [docs/vbs-2.0.md](docs/vbs-2.0.md) for setup steps.
+On systems built for AVX-512, such as CachyOS with its `znver4` or `v4`
+repositories, VBS 2.0 also needs `artitux --sysroot` (same page).
 
 ## 16 CPUs
 
@@ -114,6 +116,8 @@ options. If the game then hangs or shows a white screen, remove it again. See
 - An error about a missing Visual C++ runtime: with Steam closed, run
   `protontricks APPID vcrun2022` for the game's prefix.
 - `artitux: command not found`: use the full path.
+- If Rayman Legends Retold crashes or stays on a black screen with GE-Proton11-17,
+  update Artitux. GE-Proton11-15 also worked in our tests.
 - The game does not start: try it with no other wrappers, and make sure a
   sandboxed launcher can see the wrapper and the library.
 

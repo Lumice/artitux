@@ -1,7 +1,8 @@
 //! Interposes `mmap` so Artitux observes new mappings for the Artifact loader
 //! (`resolver::observe`), CPUID Wine-view cache invalidation
-//! (`cpuid::note_mapping`), and file-mapping generation tracking
-//! (`maps::note_file_mapping`).
+//! (`cpuid::note_mapping`), file-mapping generation tracking
+//! (`maps::note_file_mapping`), and the Wine fixes
+//! (`wine_stack::note_mapping`, `wine_pe::note_mapping`).
 
 #[cfg(not(test))]
 use core::ffi::{c_int, c_void};
@@ -68,6 +69,8 @@ pub unsafe extern "C" fn mmap(
             crate::maps::note_file_mapping();
         }
         crate::resolver::observe(result as usize, prot, fd, offset);
+        crate::wine_pe::note_mapping(result, length, prot, flags, fd, offset);
     }
+    crate::wine_stack::note_mapping();
     result
 }

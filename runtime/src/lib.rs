@@ -73,6 +73,10 @@ mod artifact_seccomp;
 mod peb_heaps;
 #[cfg(feature = "artifact")]
 mod resolver;
+#[cfg(all(feature = "artifact", not(test)))]
+mod wine_pe;
+#[cfg(all(feature = "artifact", not(test)))]
+mod wine_stack;
 
 #[cfg(feature = "cpuid")]
 pub mod cpuid;

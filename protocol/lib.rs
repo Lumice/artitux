@@ -16,3 +16,5 @@ pub mod environment;
 pub mod faketime;
 pub mod gamescope;
 pub mod kuser;
+pub mod wine_pe;
+pub mod wine_stack;

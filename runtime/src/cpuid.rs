@@ -449,7 +449,7 @@ impl WineViewCache {
             return;
         }
         let index = self.next.load(Ordering::Relaxed) as usize % WINE_VIEW_CACHE_CAP;
-        self.next.store((index + 1) as u32, Ordering::Relaxed);
+        self.next.store((index + 1) as u32, Ordering::Release);
         let sequence = self.sequences[index].load(Ordering::Relaxed);
         self.sequences[index].store(sequence.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
@@ -466,6 +466,11 @@ impl WineViewCache {
 impl WineViewCache {
     /// Whether `[start, end)` overlaps anything a cached answer depends on.
     fn overlaps(&self, start: u64, end: u64) -> bool {
+        // The cursor stays in 1..=CAP after the first insert, even on wrap.
+        // Most preloaded helper processes never populate this cache.
+        if self.next.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         (0..WINE_VIEW_CACHE_CAP).any(|index| {
             let cached_end = self.ends[index].load(Ordering::Relaxed);
             let depend = self.depends[index].load(Ordering::Relaxed);
@@ -1039,11 +1044,13 @@ mod wine_view_cache_tests {
         assert_eq!(cache.lookup(0x1010, 1), None);
         let last = (super::WINE_VIEW_CACHE_CAP as u64 + 1) * 0x1000;
         assert_eq!(cache.lookup(last + 0x10, 1), Some(true));
+        assert!(cache.overlaps(last, last + 1));
     }
 
     #[test]
     fn overlap_covers_the_range_and_the_image_it_depends_on() {
         let cache = WineViewCache::new();
+        assert!(!cache.overlaps(0, u64::MAX));
         // Anonymous code at 0x5000..0x7000 decided by an image whose header is at 0x1000.
         cache.insert(0x5000, 0x1000, 0x7000, 1, false);
         assert!(cache.overlaps(0x6000, 0x6001));
@@ -1061,6 +1068,7 @@ mod wine_view_cache_tests {
         cache.sequences[1].store(5, Ordering::Relaxed);
         cache.reset_after_fork();
         assert_eq!(cache.lookup(0x1800, 1), None);
+        assert!(!cache.overlaps(0, u64::MAX));
         cache.insert(0x3000, 0x3000, 0x4000, 1, false);
         assert_eq!(cache.lookup(0x3800, 1), Some(false));
 

@@ -75,6 +75,8 @@ mod peb_heaps;
 mod resolver;
 #[cfg(all(feature = "artifact", not(test)))]
 mod wine_pe;
+#[cfg(feature = "artifact")]
+mod wine_protection;
 #[cfg(all(feature = "artifact", not(test)))]
 mod wine_stack;
 

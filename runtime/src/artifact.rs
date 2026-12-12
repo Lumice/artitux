@@ -98,7 +98,8 @@ fn trace_protocol(bit: u32, message: &core::ffi::CStr) {
     let _ = (bit, message);
 }
 
-extern "C" fn initialize_capabilities() {
+#[unsafe(no_mangle)]
+extern "C" fn artitux_setup_capabilities() {
     // Linux exposes this bit only when userspace FSGSBASE is enabled.
     let available = unsafe { libc::getauxval(libc::AT_HWCAP2) } & 2 != 0;
     FSGSBASE_AVAILABLE.store(available, Ordering::Release);
@@ -106,7 +107,7 @@ extern "C" fn initialize_capabilities() {
 
 #[used]
 #[unsafe(link_section = ".init_array.00101")]
-static INITIALIZE_CAPABILITIES: extern "C" fn() = initialize_capabilities;
+static INITIALIZE_CAPABILITIES: extern "C" fn() = artitux_setup_capabilities;
 
 pub(crate) fn mark_detected() {
     DETECTED.store(true, Ordering::Release);

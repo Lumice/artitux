@@ -81,7 +81,10 @@ Some distributions build their packages for x86-64-v4 or znver4, for example
 the CachyOS `znver4` and `v4` repositories. Those packages use AVX-512, so they
 crash (`SIGILL`) when `XCR0` is `0x7`. Without the step below, a VBS 2.0 game
 can fail before Wine starts. The `XCR0` line in `artitux --check` tests host
-programs. It does not run Proton inside the container.
+programs without changing your Wine prefix. If the result is `unknown`, check
+that both `bash` and `python3` are available and run the check again. The test
+does not run Proton inside the container. Enable `ARTITUX_DEBUG=1` to see
+errors from the deferred XCR0 request during launch.
 
 On Arch Linux and CachyOS, build a private set of generic Arch Linux libraries
 once:
@@ -95,6 +98,11 @@ It downloads about 1 GB of packages (glibc, Mesa, the Vulkan drivers, and their
 them in `~/.local/share/artitux/sysroot`. It needs no root rights. With an
 NVIDIA GPU it also copies your installed NVIDIA driver files, so run it again
 after every NVIDIA driver update. `artitux --check` and the launcher remind you.
+
+To choose a different location, set `ARTITUX_SYSROOT` to a new absolute
+directory path. Rebuilds require an existing Artitux marker and use
+`flock` to prevent simultaneous updates. If replacement fails, Artitux
+restores the previous copy or prints where it was saved.
 
 For a VBS 2.0 game, Artitux then gives this library set to the Steam Linux
 Runtime container (Steam and umu-based launchers such as Faugus, Lutris and

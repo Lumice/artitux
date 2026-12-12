@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +43,15 @@ static int failures = 0;
 		failures++; \
 	} \
 } while (0)
+
+/* Check the guest independently so a missing module hook still fails on
+ * a capable CPU. CPUID.7.0:ECX[2] is UMIP.
+ */
+static bool guest_has_umip(void)
+{
+	unsigned int a, b, c, d;
+	return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (c & (1U << 2));
+}
 
 static inline uint64_t read_xcr0(void)
 {
@@ -195,6 +205,9 @@ static int run_umip_only_worker(uint64_t host_xcr0)
 	if ((host_xcr0 & 0xe0) == 0xe0)
 		CHECK(try_avx512_insn(), "umip-only worker lost AVX-512");
 
+	if (!guest_has_umip())
+		return failures ? 1 : 0;
+
 	uint16_t lim1 = read_sgdt_stack();
 	uint16_t lim2 = read_sgdt_rip();
 	uint16_t lim3 = read_sidt_stack();
@@ -248,7 +261,9 @@ static int run_xcr0_worker(uint64_t host_xcr0)
 	      (unsigned long long)xstate_bv);
 
 	/* UMIP must also work simultaneously */
-	CHECK(read_sgdt_stack() == 0x007f, "xcr0+umip sgdt limit=0x%04x", read_sgdt_stack());
+	bool umip = guest_has_umip();
+	if (umip)
+		CHECK(read_sgdt_stack() == 0x007f, "xcr0+umip sgdt limit=0x%04x", read_sgdt_stack());
 
 	/* Synchronous signals + YMM preservation */
 	struct sigaction sa = {0};
@@ -343,7 +358,7 @@ static int run_xcr0_worker(uint64_t host_xcr0)
 	for (int i = 0; i < 200; i++) {
 		pid_t p = fork();
 		if (p == 0) {
-			int ok = (read_xcr0() == 7) && (read_sgdt_stack() == 0x007f);
+			int ok = (read_xcr0() == 7) && (!umip || read_sgdt_stack() == 0x007f);
 			_exit(ok ? 0 : 1);
 		}
 		int st = 0;
@@ -369,7 +384,7 @@ static int run_xcr0_worker(uint64_t host_xcr0)
 		      WIFSIGNALED(st32) ? WTERMSIG(st32) : 0);
 	}
 
-	printf("PASS: xcr0+umip worker (xsave/ptrace/sigalrm/ia32-sigreturn/threads/forks/lazy-syscall passed)\n");
+	printf("PASS: xcr0 worker (xsave/ptrace/sigalrm/ia32-sigreturn/threads/forks/lazy-syscall passed)\n");
 	return failures ? 1 : 0;
 }
 
@@ -444,6 +459,9 @@ int main(int argc, char **argv)
 
 	printf("=== artitux_kmod VM torture suite ===\n");
 	uint64_t host_xcr0 = read_xcr0();
+	bool umip = guest_has_umip();
+	if (!umip)
+		printf("SKIP: guest CPU lacks UMIP, running XCR0 tests only\n");
 	bool has_pku = !!(host_xcr0 & (1ULL << 9));
 	printf("INFO: guest boot XCR0 = 0x%llx (PKU=%d), CPUs = %ld\n",
 	       (unsigned long long)host_xcr0, has_pku, sysconf(_SC_NPROCESSORS_ONLN));
@@ -466,11 +484,13 @@ int main(int argc, char **argv)
 	CHECK(info.abi_version == ARTITUX_KMOD_ABI_VERSION, "bad abi version");
 	CHECK(info.host_xcr0 == host_xcr0, "host_xcr0 mismatch");
 	CHECK(info.capabilities & ARTITUX_CAP_XCR0_HOOK, "XCR0 hook not active");
-	CHECK(info.capabilities & ARTITUX_CAP_UMIP_HOOK, "UMIP hook not active");
+	if (umip)
+		CHECK(info.capabilities & ARTITUX_CAP_UMIP_HOOK, "UMIP hook not active");
 
 	CHECK(try_avx512_insn(), "unrestricted process AVX-512 failed");
-	CHECK(read_sgdt_stack() == 0x0000, "unrestricted sgdt should be 0x0000 (got 0x%04x)",
-	      read_sgdt_stack());
+	if (umip)
+		CHECK(read_sgdt_stack() == 0x0000, "unrestricted sgdt should be 0x0000 (got 0x%04x)",
+		      read_sgdt_stack());
 
 	char hx_str[32];
 	snprintf(hx_str, sizeof(hx_str), "0x%llx", (unsigned long long)host_xcr0);
@@ -572,7 +592,10 @@ int main(int argc, char **argv)
 	CHECK(tracked == 0, "tracked_tasks leaked: %ld", tracked);
 	CHECK(act_xcr0 == 0, "active_xcr0_tasks leaked: %ld", act_xcr0);
 	CHECK(missed == 0, "switch_fpu_missed non-zero: %ld", missed);
-	CHECK(umip_cnt > 0, "umip_fixups == 0");
+	CHECK(read_sysfs_long("/sys/module/artitux_kmod/parameters/policy_failures") == 0,
+	      "policy allocation failed or counter unavailable");
+	if (umip)
+		CHECK(umip_cnt > 0, "umip_fixups == 0");
 	CHECK(sw_cnt > 0, "xcr0_switches == 0");
 
 	/* Unload -> Reload -> Re-verify -> Unload cycle */
@@ -584,7 +607,7 @@ int main(int argc, char **argv)
 	if (devfd >= 0) {
 		char rbuf[256] = {0};
 		ssize_t rn = read(devfd, rbuf, sizeof(rbuf) - 1);
-		CHECK(rn > 0 && strstr(rbuf, "xcr0_hook=1") && strstr(rbuf, "umip=1"),
+		CHECK(rn > 0 && strstr(rbuf, "xcr0_hook=1") && strstr(rbuf, umip ? "umip=1" : "umip=0"),
 		      "read(/dev/artitux) unexpected: '%s'", rbuf);
 		pid_t p3 = fork();
 		if (p3 == 0) {
@@ -616,7 +639,7 @@ int main(int argc, char **argv)
 	CHECK(check_kmsg_clean(), "kernel warnings/errors found in dmesg");
 
 	printf("=== VM TEST RESULT: %s (failures=%d) ===\n",
-	       failures == 0 ? "ALL PASSED" : "FAILED", failures);
+	       failures ? "FAILED" : (umip ? "ALL PASSED" : "XCR0 PASSED, UMIP SKIPPED"), failures);
 	fflush(stdout);
 	fflush(stderr);
 	sync();

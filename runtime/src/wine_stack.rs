@@ -203,21 +203,17 @@ unsafe fn patch(ntdll: &Ntdll) -> Outcome {
         return Outcome::Absent;
     };
     let target = code_start + floor;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let Ok(page_size) = usize::try_from(page_size) else {
-        return Outcome::Failed;
+    // SAFETY: the four bytes are the matched immediate in ntdll's RX text.
+    // Wine has not started a second thread yet.
+    let patched = unsafe {
+        crate::wine_protection::edit_code(target, 4, libc::PROT_READ | libc::PROT_EXEC, || {
+            (target as *mut u32).write_unaligned(0);
+            true
+        })
     };
-    let page = target & !(page_size - 1);
-    let span = target + 4 - page;
-    let protect = |protection: c_int| unsafe {
-        libc::syscall(libc::SYS_mprotect, page, span, protection as libc::c_long) == 0
-    };
-    if !protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) {
-        return Outcome::Failed;
+    if patched {
+        Outcome::Patched
+    } else {
+        Outcome::Failed
     }
-    // SAFETY: the page is writable and the 4 bytes are the `mov esi`
-    // immediate matched above; Wine has not started a second thread yet.
-    unsafe { (target as *mut u32).write_unaligned(0) };
-    protect(libc::PROT_READ | libc::PROT_EXEC);
-    Outcome::Patched
 }

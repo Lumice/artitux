@@ -102,16 +102,33 @@ unsafe fn arm_late_xcr0(argc: c_int, argv: *const *const c_char) {
     {
         return;
     }
-    let fd = unsafe { libc::open(c"/dev/artitux".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd >= 0 {
+    if let Err(_error) = request_xcr0(c"/dev/artitux") {
+        #[cfg(feature = "debug")]
         unsafe {
-            libc::write(fd, b"xcr0".as_ptr().cast(), 4);
-            libc::close(fd);
+            crate::debug::debug_log_dec(
+                c"deferred XCR0 request failed, errno=".as_ptr(),
+                _error as u64,
+            );
         }
     }
 }
 
-unsafe extern "C" fn initialize(
+fn request_xcr0(device: &CStr) -> Result<(), c_int> {
+    let fd = unsafe { libc::open(device.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    let result = match unsafe { libc::write(fd, b"xcr0".as_ptr().cast(), 4) } {
+        4 => Ok(()),
+        -1 => Err(unsafe { *libc::__errno_location() }),
+        _ => Err(libc::EIO),
+    };
+    unsafe { libc::close(fd) };
+    result
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn artitux_setup_config(
     argc: c_int,
     argv: *const *const c_char,
     _envp: *const *const c_char,
@@ -142,11 +159,18 @@ unsafe extern "C" fn initialize(
 #[used]
 #[unsafe(link_section = ".init_array.00202")]
 static INITIALIZE: unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
-    initialize;
+    artitux_setup_config;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_request_reports_open_and_write_errors() {
+        assert_eq!(request_xcr0(c"/dev/null"), Ok(()));
+        assert_eq!(request_xcr0(c"/dev/null/missing"), Err(libc::ENOTDIR));
+        assert_eq!(request_xcr0(c"/dev/full"), Err(libc::ENOSPC));
+    }
 
     fn defer<const N: usize>(args: &[&CStr; N]) -> bool {
         let argv = args.map(CStr::as_ptr);

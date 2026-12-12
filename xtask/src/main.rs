@@ -30,9 +30,11 @@ const EXPORTS: &[&str] = &[
 ];
 
 const ANCHORS: &[&str] = &[
+    "artitux_setup_capabilities",
     "artitux_setup_debug",
     "artitux_setup_gamescope",
     "artitux_setup_environment",
+    "artitux_setup_config",
     "artitux_setup_hooks",
 ];
 

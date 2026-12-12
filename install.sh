@@ -60,20 +60,40 @@ case "$VERSION" in
 esac
 asset_url="https://github.com/$REPO/releases/download/$VERSION/Artitux.so"
 
-tmp_lib="$(mktemp)"
+mkdir -p "$LIB_DIR" "$BIN_DIR"
+tmp_lib="$(mktemp "$LIB_DIR/.Artitux.so.XXXXXX")"
 tmp_bin=
-trap 'rm -f "$tmp_lib" "$LIB_PATH.new" ${tmp_bin:+"$tmp_bin"}' EXIT
+trap 'rm -f "$tmp_lib" ${tmp_bin:+"$tmp_bin"}' EXIT
 
 echo "artitux: downloading Artitux.so ($VERSION) from $REPO"
 curl -fsSL "$asset_url" -o "$tmp_lib"
 
-magic="$(od -An -tx1 -N4 "$tmp_lib" | tr -d ' ')"
-if [ "$magic" != "7f454c46" ]; then
-    echo "install.sh: downloaded file is not an ELF library, aborting" >&2
+digest=$(sha256sum < "$tmp_lib")
+digest=${digest%% *}
+size=$(stat -c %s "$tmp_lib")
+case "$VERSION" in
+    v1.0.[0-4]|v1.1.[0-6]|v1.1.6-beta1) ;; # Predate release manifests.
+    *)
+        manifest=$(curl -fsSL "$asset_url.manifest")
+        if [ "$manifest" != "$digest $size" ]; then
+            echo "install.sh: Artitux.so checksum or size mismatch" >&2
+            exit 1
+        fi
+        ;;
+esac
+
+# ELF64, little endian, ET_DYN, x86-64. The loader can ignore a bad
+# LD_PRELOAD and still exit successfully, so check the constructor marker.
+header=$(od -An -v -tx1 -N20 "$tmp_lib" | tr -d '[:space:]')
+case "$header" in
+    7f454c46020101??????????????????03003e00) ;;
+    *) echo "install.sh: expected an x86-64 ELF shared library" >&2; exit 1 ;;
+esac
+if ! (ulimit -c 0; env -i LD_PRELOAD="$tmp_lib" /bin/sh -c 'test "${Artitux-}" = 1'); then
+    echo "install.sh: cannot load Artitux.so" >&2
     exit 1
 fi
 
-mkdir -p "$LIB_DIR" "$BIN_DIR"
 tmp_bin="$(mktemp "$BIN_DIR/.artitux.XXXXXX")"
 escaped_lib="$(printf '%s' "$LIB_PATH" | sed "s/'/'\\\\''/g")"
 {
@@ -85,6 +105,7 @@ set -f
 EOF
     printf "lib='%s'\n" "$escaped_lib"
     printf "version='%s'\n" "$VERSION"
+    printf "digest='%s'\n" "$digest"
     cat <<'EOF'
 
 # A private sysroot of generic Arch Linux libraries (glibc, Mesa, Vulkan
@@ -108,8 +129,31 @@ sysroot_stale_nvidia() {
     fi
 }
 
+check_sysroot_target() {
+    if [ ! -L "$sysroot" ]; then
+        [ -e "$sysroot" ] || return 0
+        marker="$sysroot/.artitux-sysroot"
+        if [ -d "$sysroot" ] && [ -f "$marker" ] && [ ! -L "$marker" ] &&
+           grep -q '^built=.' "$marker"; then
+            return 0
+        fi
+    fi
+    echo "artitux: refusing to replace an unmanaged sysroot: $sysroot" >&2
+    return 1
+}
+
+cleanup_sysroot() {
+    if [ -d "$work/previous" ] && [ "$published" = 0 ]; then
+        if [ -e "$sysroot" ] || [ -L "$sysroot" ] || ! mv -T "$work/previous" "$sysroot"; then
+            echo "artitux: previous sysroot preserved at $work/previous" >&2
+            return 1
+        fi
+    fi
+    rm -rf -- "$work"
+}
+
 build_sysroot() {
-    for tool in pacman pacman-key unshare ldconfig bsdtar; do
+    for tool in pacman pacman-key unshare ldconfig bsdtar flock; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             echo "artitux: --sysroot needs $tool (Arch Linux or CachyOS)" >&2
             return 1
@@ -123,9 +167,20 @@ build_sysroot() {
         /*) ;;
         *) echo "artitux: ARTITUX_SYSROOT must be an absolute path" >&2; return 1 ;;
     esac
+    while [ "${sysroot%/}" != "$sysroot" ]; do sysroot=${sysroot%/}; done
+    case "${sysroot##*/}" in
+        ""|.|..) echo "artitux: invalid sysroot directory" >&2; return 1 ;;
+    esac
+    parent=${sysroot%/*}/
+    mkdir -p "$parent"
+    exec 9<"$parent"
+    flock -n 9 || { echo "artitux: sysroot directory is busy" >&2; return 1; }
+    check_sysroot_target
     mirror=${ARTITUX_SYSROOT_MIRROR:-https://geo.mirror.pkgbuild.com}
-    work="$sysroot.build"
-    rm -rf "$work"
+    work=$(mktemp -d "$parent.artitux-build.XXXXXXXX")
+    published=0
+    trap cleanup_sysroot EXIT
+    trap 'exit 1' HUP INT TERM
     mkdir -p "$work/db" "$work/cache" "$work/gnupg" "$work/root"
     {
         printf '[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\nDisableSandbox\n'
@@ -156,10 +211,17 @@ build_sysroot() {
                 --exclude .INSTALL --exclude .CHANGELOG
         done
         ldconfig -r "$work/root"
-    ' sh "$work" $packages; then
-        echo "artitux: building the sysroot failed; see $work/pacman.log" >&2
+    ' sh "$work" $packages 9<&-; then
+        echo "artitux: building the sysroot failed" >&2
+        if [ -f "$work/pacman.log" ]; then tail -n 30 "$work/pacman.log" >&2; fi
         return 1
     fi
+    for file in usr/lib/libc.so.6 usr/lib32/libc.so.6; do
+        if [ ! -s "$work/root/$file" ]; then
+            echo "artitux: incomplete sysroot, missing $file" >&2
+            return 1
+        fi
+    done
 
     # NVIDIA's user-space driver must match the loaded kernel module, so copy
     # the host's files (NVIDIA's own binaries, not built for x86-64-v4).
@@ -186,16 +248,17 @@ build_sysroot() {
         done
         IFS=$old_ifs
     fi
-    rm -rf "$work/cache" "$work/db" "$work/gnupg"
+    built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     {
-        echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "built=$built"
         echo "mirror=$mirror"
         echo "nvidia=$nvidia"
     } >"$work/root/.artitux-sysroot"
-    rm -rf "$sysroot.old"
-    if [ -e "$sysroot" ]; then mv "$sysroot" "$sysroot.old"; fi
-    mv "$work/root" "$sysroot"
-    rm -rf "$sysroot.old" "$work"
+    check_sysroot_target
+    if [ -d "$sysroot" ]; then mv -T "$sysroot" "$work/previous"; fi
+    mv -T "$work/root" "$sysroot"
+    sysroot_ready || { echo "artitux: sysroot publication failed" >&2; return 1; }
+    published=1
     echo "artitux: sysroot ready: $sysroot ($(du -sh "$sysroot" | cut -f1))"
 }
 
@@ -222,10 +285,16 @@ check() {
     }
 
     echo "artitux $version"
-    if [ -r "$lib" ]; then
-        report library ok "$lib"
-    else
+    library_ok=0
+    if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
         report library FAIL "not found: $lib (reinstall with install.sh)"
+    elif ! actual=$(sha256sum < "$lib") || [ "${actual%% *}" != "$digest" ]; then
+        report library FAIL "checksum mismatch: $lib (reinstall with install.sh)"
+    elif ! (ulimit -c 0; env -i LD_PRELOAD="$lib" /bin/sh -c 'test "${Artitux-}" = 1'); then
+        report library FAIL "cannot load $lib"
+    else
+        library_ok=1
+        report library ok "$lib"
     fi
 
     if [ -z "$flags" ]; then
@@ -262,18 +331,23 @@ check() {
     # before Wine (bash, python3). On a system built for x86-64-v4 or znver4
     # they use AVX-512 and die with SIGILL. Arm a throwaway child the way the
     # launcher does and run them. Prints the program that crashed, "unknown"
-    # if the child could not be armed, or nothing.
+    # with a reason if a probe failed, or nothing if both passed.
     xcr0_probe() {
+        failure=
         for probe in bash python3; do
-            command -v "$probe" >/dev/null 2>&1 || continue
+            if ! command -v "$probe" >/dev/null 2>&1; then
+                failure="missing $probe"
+                continue
+            fi
             case "$probe" in
                 bash) set -- bash -c '/bin/true && /bin/true' ;;
                 python3) set -- python3 -c 'import json, subprocess' ;;
             esac
             probe_preload=
-            if [ -r "$lib" ]; then probe_preload=$lib; fi
+            if [ "$library_ok" = 1 ]; then probe_preload=$lib; fi
             probe_status=0
             (
+                unset WINEPREFIX ARTITUX_XCR0_LATE
                 LD_PRELOAD="$probe_preload" sh -c '
                     ulimit -c 0 2>/dev/null || :
                     [ -n "$LD_PRELOAD" ] || unset LD_PRELOAD
@@ -283,10 +357,13 @@ check() {
                 exit $?
             ) 2>/dev/null || probe_status=$?
             case "$probe_status" in
-                125) echo unknown; return 0 ;;
+                0) ;;
+                125) echo "unknown:could not arm a test process through /dev/artitux"; return 0 ;;
                 132) echo "$probe"; return 0 ;; # 128 + SIGILL
+                *) failure="$probe exited with status $probe_status" ;;
             esac
         done
+        if [ -n "$failure" ]; then echo "unknown:$failure"; fi
     }
 
     if [ -z "$flags" ]; then
@@ -309,7 +386,7 @@ check() {
                 crashed=$(xcr0_probe)
                 case "$crashed" in
                     "") report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod" ;;
-                    unknown) report XCR0 unknown "could not arm a test process through /dev/artitux" ;;
+                    unknown:*) report XCR0 unknown "${crashed#unknown:}" ;;
                     *)
                         stale=
                         if sysroot_ready; then stale=$(sysroot_stale_nvidia); fi
@@ -391,8 +468,9 @@ case "${1-}" in
             exit 0
         fi
         if [ "$1" = --sysroot ]; then
-            build_sysroot && exit 0
-            exit 1
+            # A conditional call would suppress errexit inside the builder.
+            build_sysroot
+            exit 0
         fi
         check && exit 0
         exit 1
@@ -598,12 +676,10 @@ EOF
 } >"$tmp_bin"
 chmod 0755 "$tmp_bin"
 
-# Replace the library and the launcher back to back, each with a rename, so
-# an interrupted upgrade does not leave a launcher reporting another release.
+# Each temporary file is on the destination filesystem.
 chmod 0644 "$tmp_lib"
-mv -f "$tmp_lib" "$LIB_PATH.new"
-mv -f "$LIB_PATH.new" "$LIB_PATH"
-mv -f "$tmp_bin" "$BIN_PATH"
+mv -fT "$tmp_lib" "$LIB_PATH"
+mv -fT "$tmp_bin" "$BIN_PATH"
 tmp_bin=
 
 if [ "$INSTALL_GLOBAL" -eq 1 ]; then

@@ -7,7 +7,15 @@ trap 'rm -rf "$work"' EXIT
 
 cat > "$work/curl" <<'STUB'
 #!/bin/sh
-[ "$1" = -fsSL ] && [ "$3" = -o ] || exit 1
+[ "$1" = -fsSL ] || exit 1
+case "$2" in
+    *.manifest)
+        if [ -n "${BAD_MANIFEST-}" ]; then echo invalid; exit 0; fi
+        sum=$(sha256sum < "$LOCAL_ARTITUX_SO")
+        echo "${sum%% *} $(stat -c %s "$LOCAL_ARTITUX_SO")"
+        exit 0 ;;
+esac
+[ "$3" = -o ] || exit 1
 cp "$LOCAL_ARTITUX_SO" "$4"
 STUB
 cat > "$work/gamescope" <<'STUB'
@@ -18,6 +26,24 @@ chmod +x "$work/curl" "$work/gamescope"
 env -u LD_PRELOAD HOME="$work" PATH="$work:$PATH" ARTITUX_VERSION=test \
     LOCAL_ARTITUX_SO="$library" bash install.sh >/dev/null
 installed="$work/.local/share/artitux/Artitux.so"
+cp "$work/.local/bin/artitux" "$work/saved-wrapper"
+reject_upgrade() {
+    if env -u LD_PRELOAD HOME="$work" PATH="$work:$PATH" ARTITUX_VERSION=broken \
+        LOCAL_ARTITUX_SO="$1" BAD_MANIFEST="${2-}" bash install.sh >"$work/install.log" 2>&1; then
+        echo "accepted invalid upgrade" >&2
+        exit 1
+    fi
+    cmp "$library" "$installed"
+    cmp "$work/saved-wrapper" "$work/.local/bin/artitux"
+}
+printf '\177ELF' > "$work/short"
+reject_upgrade "$work/short"
+reject_upgrade "$library" yes
+reject_upgrade /bin/true
+cp "$work/short" "$installed"
+if ARTITUX_XCR0=0 "$work/.local/bin/artitux" --check > "$work/broken-status"; then exit 1; fi
+grep -Eq '^  library +FAIL .*checksum' "$work/broken-status"
+cp "$library" "$installed"
 ln -s "$installed" "$work/gameoverlayrenderer.so"
 actual=$(env -u WINEPREFIX ARTITUX_UMIP=0 ARTITUX_XCR0=0 \
     LD_PRELOAD="libm.so.6 $work/gameoverlayrenderer.so:$installed libdl.so.2" \
@@ -64,6 +90,19 @@ printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
 check_status
 grep -Eq '^  UMIP +ok ' "$work/status"
 grep -Eq '^  XCR0 +ok ' "$work/status"
+# Probing host programs must never initialize an inherited Wine prefix.
+printf 'WINE REGISTRY Version 2\n' > "$reg"
+cp "$reg" "$work/original.reg"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status -u ARTITUX_HWPROFILE WINEPREFIX="$work/prefix"
+grep -Eq '^  XCR0 +ok ' "$work/status"
+cmp "$reg" "$work/original.reg"
+mkdir "$work/failed"
+printf '#!/bin/sh\nexit 127\n' > "$work/failed/python3"
+chmod +x "$work/failed/python3"
+printf 'abi=1 umip=1 xcr0_hook=1 xcr0_native=0\n' > "$work/device"
+check_status PATH="$work/failed:$PATH"
+grep -Eq '^  XCR0 +unknown +python3 exited with status 127' "$work/status"
 # Host programs that die with SIGILL under XCR0 = 0x7 (x86-64-v4/znver4 builds).
 mkdir "$work/sigill"
 printf '#!/bin/sh\nkill -ILL $$\n' > "$work/sigill/bash"
@@ -110,3 +149,4 @@ rm "$work/device"
 ln -s /dev/full "$work/device"
 env -u WINEPREFIX ARTITUX_UMIP=1 ARTITUX_XCR0=0 sh "$work/check" /bin/true 2>"$work/arm.log"
 grep -Fq 'failed to arm' "$work/arm.log"
+bash tests/sysroot.sh "$work/.local/bin/artitux"

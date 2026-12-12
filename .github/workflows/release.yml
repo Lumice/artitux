@@ -15,12 +15,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo xtask build
+      - run: bash tests/launcher.sh target/runtime/Artitux.so
       - run: readelf -W --version-info target/runtime/Artitux.so
       - run: |
+          lib=target/runtime/Artitux.so
+          sum=$(sha256sum < "$lib")
+          echo "${sum%% *} $(stat -c %s "$lib")" > "$lib.manifest"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" target/runtime/Artitux.so --clobber
+            gh release upload "$GITHUB_REF_NAME" "$lib" "$lib.manifest" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" target/runtime/Artitux.so --title "$GITHUB_REF_NAME" --generate-notes
+            notes="docs/releases/$GITHUB_REF_NAME.md"
+            options=(--generate-notes)
+            if [ -f "$notes" ]; then options=(--notes-file "$notes"); fi
+            gh release create "$GITHUB_REF_NAME" "$lib" "$lib.manifest" --title "Artitux ${GITHUB_REF_NAME#v}" "${options[@]}"
           fi
         env:
           GH_TOKEN: ${{ github.token }}

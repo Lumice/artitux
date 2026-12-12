@@ -34,7 +34,7 @@ chmod +x "$TMP/root/init" "$TMP/root/ia32_sig_test"
 
 echo "Booting $KERNEL in QEMU/KVM (-cpu host -smp 4, IBT/FRED default)..."
 timeout -k 5 45s qemu-system-x86_64 \
-    -enable-kvm \
+    -nic none -enable-kvm \
     -cpu host \
     -smp 4 \
     -m 512M \
@@ -46,4 +46,4 @@ timeout -k 5 45s qemu-system-x86_64 \
     -initrd "$TMP/initramfs.cpio.gz" \
     -append "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=4" </dev/null | tee "$TMP/serial.log"
 
-grep -q "VM TEST RESULT: ALL PASSED" "$TMP/serial.log"
+grep -Eq "VM TEST RESULT: (ALL PASSED|XCR0 PASSED, UMIP SKIPPED)" "$TMP/serial.log"

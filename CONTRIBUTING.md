@@ -38,6 +38,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo doc --workspace --no-deps --locked
 cargo xtask build
+bash tests/launcher.sh target/runtime/Artitux.so
 ```
 
 If the change affects runtime behaviour, test it with the relevant Wine or

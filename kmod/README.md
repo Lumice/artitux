@@ -22,7 +22,7 @@ sudo make install-dkms
 
 An upgrade builds in a private DKMS tree before switching the target kernel. If the build fails, the installer prints the compiler log. If installation or loading fails, it attempts to restore the previous build. A running game can hold the old module open. In that case, reload the module after closing the game or reboot.
 
-Reinstalling identical sources on a kernel with a working installation reuses its build. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.3.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
+Reinstalling identical sources on a kernel with a working installation reuses its build. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.4.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
 
 Verify that it is active:
 
@@ -56,7 +56,7 @@ You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C
   make vm-test
   ```
 
-  The full suite requires a host that exposes UMIP and AVX-512 to the guest. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
+  The full suite requires a host that exposes UMIP and AVX-512 to the guest. If the guest CPU lacks UMIP, the test reports `XCR0 PASSED, UMIP SKIPPED` when the remaining checks pass. A missing hook on a guest with UMIP still fails the test. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
 
 ## How it works
 
@@ -73,4 +73,6 @@ You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C
 - `umip_global=0|1` (default `0`): apply the UMIP `SGDT`/`SIDT` fixup systemwide instead of per-process.
 - `umip_dummy_limit=0x007f`: 16-bit GDT limit written for `SGDT`.
 - `umip_idt_limit=0x0fff`: 16-bit IDT limit written for `SIDT`.
-- Read-only counters under `/sys/module/artitux_kmod/parameters/`: `host_xcr0`, `tracked_tasks`, `active_xcr0_tasks`, `xcr0_switches`, `umip_fixups`, `switch_fpu_missed`.
+- Read-only counters under `/sys/module/artitux_kmod/parameters/`: `host_xcr0`, `tracked_tasks`, `active_xcr0_tasks`, `policy_failures`, `xcr0_switches`, `umip_fixups`, `switch_fpu_missed`.
+
+A nonzero `policy_failures` count means the module could not allocate a policy for a new task. Check for memory pressure if a game fails to start.

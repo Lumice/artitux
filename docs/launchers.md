@@ -47,7 +47,18 @@ contain spaces or colons. This loads the library directly. Use the wrapper if
 you need it to read the game's Steam app ID, arm the per-process kernel module,
 or filter the Steam overlay from Gamescope's preload list.
 
+## Wine
+
+When starting Wine directly, you can give it a relative path from the game
+directory, for example `~/.local/bin/artitux wine ./game.exe`.
+
 ## Installer options
+
+The installer checks the library format and tests that it loads before
+replacing your installation. For releases after v1.1.6 it also compares the
+download size and SHA-256 checksum with `Artitux.so.manifest` from the same
+release. If `artitux --check` reports a checksum mismatch, reinstall to get
+a matching launcher and library.
 
 To install a specific release, set `ARTITUX_VERSION`. Replace `vX.Y.Z` with a
 published release tag:

@@ -172,30 +172,15 @@ pub(crate) fn note_mapping(
 /// Rewrite the branch at `target` in a mapping created with `prot`, and put
 /// that protection back. Leaves bytes it does not recognise unchanged.
 unsafe fn rewrite(target: usize, prot: c_int, branch: &Branch) -> bool {
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let Ok(page_size) = usize::try_from(page_size) else {
-        return false;
-    };
-    let page = target & !(page_size - 1);
-    let span = target + LENGTH - page;
-    let protect = |protection: c_int| unsafe {
-        libc::syscall(libc::SYS_mprotect, page, span, protection as libc::c_long) == 0
-    };
-    let access = libc::PROT_READ | libc::PROT_WRITE;
-    let opened = prot & access != access;
-    if opened && !protect(prot | access) {
-        return false;
+    // SAFETY: note_mapping verified a private mapping covering this branch.
+    unsafe {
+        crate::wine_protection::edit_code(target, LENGTH, prot, || {
+            let bytes = target as *mut [u8; LENGTH];
+            if bytes.read_unaligned() != branch.original {
+                return false;
+            }
+            bytes.write_unaligned(branch.replacement);
+            true
+        })
     }
-    let bytes = target as *mut [u8; LENGTH];
-    // SAFETY: the mapping covers these bytes and is readable and writable.
-    let current = unsafe { bytes.read_unaligned() };
-    let rewritten = current == branch.original;
-    if rewritten {
-        // SAFETY: as above; the mapping is private, so the file is unchanged.
-        unsafe { bytes.write_unaligned(branch.replacement) };
-    }
-    if opened {
-        protect(prot);
-    }
-    rewritten
 }

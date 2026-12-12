@@ -111,8 +111,11 @@ fn is_system32_helper(executable: &[u8]) -> bool {
         };
     }
     let path = &lowered[..executable.len()];
-    path.windows(b"/windows/system32/".len())
-        .any(|window| window == b"/windows/system32/")
+    path.starts_with(b"windows/system32/")
+        || path.starts_with(b"windows/syswow64/")
+        || path
+            .windows(b"/windows/system32/".len())
+            .any(|window| window == b"/windows/system32/")
         || path
             .windows(b"/windows/syswow64/".len())
             .any(|window| window == b"/windows/syswow64/")
@@ -133,7 +136,11 @@ fn argv0_is_unix_loader(bytes: &[u8]) -> bool {
             .any(|window| window == b"pressure-vessel")
 }
 
-fn game_executable_argument(argc: c_int, argv: *const *const c_char) -> Option<*const c_char> {
+fn game_executable_argument(
+    argc: c_int,
+    argv: *const *const c_char,
+    relative_exists: impl Fn(&CStr) -> bool,
+) -> Option<*const c_char> {
     if argc < 1 || argv.is_null() {
         return None;
     }
@@ -161,6 +168,16 @@ fn game_executable_argument(argc: c_int, argv: *const *const c_char) -> Option<*
         }
         return windows_game;
     }
+    // A direct Wine launch passes relative paths through a possible 32-bit
+    // preloader before normalizing them. Set overrides on the first exec.
+    let direct_wine = !argv0.is_null()
+        && matches!(
+            unsafe { CStr::from_ptr(argv0) }
+                .to_bytes()
+                .rsplit(|&b| b == b'/')
+                .next(),
+            Some(b"wine" | b"wine64")
+        );
     let mut windows_game = None;
     let mut unix_game = None;
     let mut windows_helper = false;
@@ -179,7 +196,12 @@ fn game_executable_argument(argc: c_int, argv: *const *const c_char) -> Option<*
         }
         if bytes.len() >= 2 && bytes[1] == b':' {
             windows_game = Some(candidate);
-        } else if bytes.starts_with(b"/") {
+        } else if bytes.starts_with(b"/")
+            || (direct_wine
+                && index == 1
+                && !bytes.starts_with(b"-")
+                && relative_exists(unsafe { CStr::from_ptr(candidate) }))
+        {
             unix_game = Some(candidate);
         }
     }
@@ -221,7 +243,11 @@ pub unsafe extern "C" fn artitux_setup_environment(
 ) {
     unsafe {
         crate::registry::init_registry();
-        let game_process = game_executable_argument(argc, argv).is_some();
+        // Bare names can also refer to Wine built-ins such as cmd.exe.
+        let game_process = game_executable_argument(argc, argv, |path| {
+            libc::access(path.as_ptr(), libc::F_OK) == 0
+        })
+        .is_some();
         GAME_PROCESS.store(game_process, Ordering::Release);
         if libc::getenv(c"Artitux".as_ptr()).is_null() {
             libc::setenv(c"Artitux".as_ptr(), c"1".as_ptr(), 0);
@@ -243,3 +269,29 @@ pub unsafe extern "C" fn artitux_setup_environment(
 #[unsafe(link_section = ".init_array.00201")]
 static INITIALIZE: unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) =
     artitux_setup_environment;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(args: &[&CStr]) -> bool {
+        let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+        game_executable_argument(argv.len() as c_int, argv.as_ptr(), |path| {
+            path != c"cmd.exe"
+        })
+        .is_some()
+    }
+
+    #[test]
+    fn relative_executables_are_scoped_to_the_direct_wine_command() {
+        assert!(game(&[c"wine", c"game.exe"]));
+        assert!(game(&[c"/usr/bin/wine64", c"./dir/game.EXE"]));
+        assert!(game(&[c"wine", c"../game.exe"]));
+        assert!(!game(&[c"wine", c"cmd.exe"]));
+        assert!(!game(&[c"wine", c"steam.exe"]));
+        assert!(!game(&[c"wine", c"windows/system32/notepad.exe"]));
+        assert!(!game(&[c"wine", c"start.exe", c"./game.exe"]));
+        assert!(!game(&[c"wine-preloader", c"wine", c"./game.exe"]));
+        assert!(!game(&[c"helper", c"game.exe"]));
+    }
+}

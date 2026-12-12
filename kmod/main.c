@@ -81,6 +81,7 @@ static u64 host_xcr0;
 static bool xcr0_hook_active;
 static u32 host_capabilities;
 
+static atomic_long_t policy_failures = ATOMIC_LONG_INIT(0);
 static atomic_t tracked_count = ATOMIC_INIT(0);
 static atomic_t active_xcr0_count = ATOMIC_INIT(0);
 
@@ -157,6 +158,13 @@ static int param_get_tracked(char *buf, const struct kernel_param *kp)
 }
 static const struct kernel_param_ops tracked_ops = { .get = param_get_tracked };
 module_param_cb(tracked_tasks, &tracked_ops, NULL, 0444);
+
+static int param_get_policy_failures(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%ld\n", atomic_long_read(&policy_failures));
+}
+static const struct kernel_param_ops policy_failure_ops = { .get = param_get_policy_failures };
+module_param_cb(policy_failures, &policy_failure_ops, NULL, 0444);
 
 static int param_get_active_xcr0(char *buf, const struct kernel_param *kp)
 {
@@ -319,12 +327,6 @@ static int set_task_policy(struct task_struct *task, u32 active_flags, u32 pendi
 	unsigned long irqflags;
 	bool put_mod = false;
 
-	if (active_flags || pending_flags) {
-		fresh = kmem_cache_alloc(policy_cache, GFP_ATOMIC);
-		if (!fresh)
-			return -ENOMEM;
-	}
-
 	raw_spin_lock_irqsave(&policy_lock, irqflags);
 	node = find_node_locked(task);
 
@@ -337,11 +339,24 @@ static int set_task_policy(struct task_struct *task, u32 active_flags, u32 pendi
 			call_rcu(&node->rcu, policy_node_free_rcu);
 		}
 		raw_spin_unlock_irqrestore(&policy_lock, irqflags);
-		if (fresh)
-			kmem_cache_free(policy_cache, fresh);
 		if (put_mod)
 			module_put(THIS_MODULE);
 		return 0;
+	}
+
+	/* Exec promotes an existing policy even under memory pressure. Only
+	 * allocate for insertion, then recheck after dropping the lock.
+	 */
+	if (!node) {
+		raw_spin_unlock_irqrestore(&policy_lock, irqflags);
+		fresh = kmem_cache_alloc(policy_cache, GFP_ATOMIC);
+		raw_spin_lock_irqsave(&policy_lock, irqflags);
+		node = find_node_locked(task);
+		if (!node && !fresh) {
+			raw_spin_unlock_irqrestore(&policy_lock, irqflags);
+			atomic_long_inc(&policy_failures);
+			return -ENOMEM;
+		}
 	}
 
 	if (node) {
@@ -349,7 +364,8 @@ static int set_task_policy(struct task_struct *task, u32 active_flags, u32 pendi
 		WRITE_ONCE(node->active_flags, active_flags);
 		WRITE_ONCE(node->pending_flags, pending_flags);
 		raw_spin_unlock_irqrestore(&policy_lock, irqflags);
-		kmem_cache_free(policy_cache, fresh);
+		if (fresh)
+			kmem_cache_free(policy_cache, fresh);
 		return 0;
 	}
 
@@ -1493,5 +1509,5 @@ module_exit(artitux_kmod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Lumice <89531268+Lumice@users.noreply.github.com>");
-MODULE_VERSION("0.1.3");
+MODULE_VERSION("0.1.4");
 MODULE_DESCRIPTION("Per-process lazy XCR0=7 and UMIP SGDT/SIDT fixup for Artitux");

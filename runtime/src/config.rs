@@ -69,26 +69,66 @@ fn env_flag_off(name: &CStr) -> bool {
     !value.is_null() && unsafe { CStr::from_ptr(value) }.to_bytes() == b"0"
 }
 
-/// Proton's `#!/usr/bin/env python3` adds an exec before the interpreter.
-/// A request from env would restrict Python itself. Leave ARTITUX_XCR0_LATE
-/// set so Python queues the request for its children instead.
+/// The launcher interface consumes this colon-separated list before it
+/// execs the service. The service itself must be identified by its argv.
+fn proton_service_requested(value: &[u8]) -> bool {
+    value.split(|&b| b == b':').any(|tool| tool == b"proton")
+}
+
+/// A pending request applies at the *next* exec. A pressure-vessel helper
+/// may run twice, once before Proton and once just before Wine. Only the
+/// latter should queue the request. Older runtimes can omit the first one.
 ///
 /// SAFETY: argv must be the argument vector supplied by glibc to the constructor.
-unsafe fn proton_env(argc: c_int, argv: *const *const c_char) -> bool {
-    if argc < 3 || argv.is_null() {
+unsafe fn defer_xcr0(argc: c_int, argv: *const *const c_char, service: bool) -> bool {
+    if argc < 2 || argv.is_null() {
         return false;
     }
-    let matches = |index: usize, expected: &[u8]| {
-        // SAFETY: only the first three arguments are inspected.
-        let arg = unsafe { *argv.add(index) };
-        !arg.is_null()
-            && unsafe { CStr::from_ptr(arg) }
-                .to_bytes()
-                .rsplit(|&b| b == b'/')
-                .next()
-                == Some(expected)
+    let arg = |index: usize| {
+        if index >= argc as usize {
+            return &[][..];
+        }
+        // SAFETY: the index is in the constructor's argument vector.
+        let ptr = unsafe { *argv.add(index) };
+        if ptr.is_null() {
+            return &[][..];
+        }
+        unsafe { CStr::from_ptr(ptr) }.to_bytes()
     };
-    matches(0, b"env") && matches(1, b"python3") && matches(2, b"proton")
+    let name = |i| arg(i).rsplit(|&b| b == b'/').next().unwrap_or_default();
+    // umu can put its shell shim between the runtime helper and Proton.
+    // Both execs must defer. Once active, the policy survives later execs.
+    let umu_proton = |i| name(i) == b"umu-shim" && name(i + 1) == b"proton";
+    match name(0) {
+        b"sh" | b"dash" | b"bash" => umu_proton(1),
+        b"env" => name(1) == b"python3" && name(2) == b"proton",
+        b"x86_64-linux-gnu-exec" => {
+            arg(1) == b"--compatible-rlimit"
+                && arg(2) == b"--"
+                && (name(3) == b"proton" || umu_proton(3))
+        }
+        b"steam-runtime-launcher-interface-0" => service && arg(1) == b"proton",
+        b"x86_64-linux-gnu-srt-launcher-service" | b"steam-runtime-launcher-service" => {
+            arg(1) == b"--exec-fallback"
+                && (2..argc as usize)
+                    .find(|&i| arg(i) == b"--")
+                    .is_some_and(|i| {
+                        matches!(
+                            name(i + 1),
+                            b"wine-preloader" | b"wine64-preloader" | b"wine" | b"wine64"
+                        )
+                    })
+        }
+        // Without a service, keep the direct Proton -> Wine path working.
+        python => {
+            service
+                && name(1) == b"proton"
+                && (python == b"python3"
+                    || python.strip_prefix(b"python3.").is_some_and(|minor| {
+                        !minor.is_empty() && minor.iter().all(u8::is_ascii_digit)
+                    }))
+        }
+    }
 }
 
 /// The module keeps XCR0 requests pending until exec, including across fork.
@@ -97,9 +137,48 @@ unsafe fn arm_late_xcr0(argc: c_int, argv: *const *const c_char) {
         return;
     }
     let _errno = crate::errno::Errno::save();
-    if unsafe { libc::access(c"/run/pressure-vessel".as_ptr(), libc::F_OK) } != 0
-        || unsafe { proton_env(argc, argv) }
-    {
+    if unsafe { libc::access(c"/run/pressure-vessel".as_ptr(), libc::F_OK) } != 0 {
+        return;
+    }
+    #[cfg(feature = "debug")]
+    if crate::debug::debug_enabled() != 0 {
+        // This runs before the CPUID fault handler is installed. OSXSAVE
+        // indicates that XGETBV is available to read XCR0.
+        if core::arch::x86_64::__cpuid(1).ecx & (1 << 27) != 0 {
+            let mut path = [0u8; 512];
+            let n = unsafe {
+                libc::readlink(
+                    c"/proc/self/exe".as_ptr(),
+                    path.as_mut_ptr().cast(),
+                    path.len(),
+                )
+            };
+            let name = usize::try_from(n)
+                .ok()
+                .and_then(|n| path.get(..n))
+                .and_then(|p| p.rsplit(|&b| b == b'/').next());
+            let prefix = match name {
+                Some(b"x86_64-linux-gnu-exec") => c"sysroot: exec helper XCR0=",
+                Some(
+                    b"x86_64-linux-gnu-srt-launcher-service" | b"steam-runtime-launcher-service",
+                ) => c"sysroot: launcher service XCR0=",
+                Some(b"wine-preloader" | b"wine64-preloader" | b"wine" | b"wine64") => {
+                    c"sysroot: Wine XCR0="
+                }
+                Some(n) if n.starts_with(b"python") => c"sysroot: Python XCR0=",
+                _ => c"sysroot: process XCR0=",
+            };
+            unsafe { crate::debug::debug_log_hex(prefix.as_ptr(), core::arch::x86_64::_xgetbv(0)) };
+        }
+    }
+    let tools = unsafe { libc::getenv(c"STEAM_COMPAT_LAUNCHER_SERVICE".as_ptr()) };
+    let service =
+        !tools.is_null() && proton_service_requested(unsafe { CStr::from_ptr(tools) }.to_bytes());
+    if unsafe { defer_xcr0(argc, argv, service) } {
+        #[cfg(feature = "debug")]
+        unsafe {
+            crate::debug::debug_log(c"sysroot: deferring XCR0 through Proton launcher".as_ptr())
+        };
         return;
     }
     if let Err(_error) = request_xcr0(c"/dev/artitux") {
@@ -172,22 +251,113 @@ mod tests {
         assert_eq!(request_xcr0(c"/dev/full"), Err(libc::ENOSPC));
     }
 
-    fn defer<const N: usize>(args: &[&CStr; N]) -> bool {
+    fn defer<const N: usize>(args: &[&CStr; N], service: bool) -> bool {
         let argv = args.map(CStr::as_ptr);
-        unsafe { proton_env(args.len() as c_int, argv.as_ptr()) }
+        unsafe { defer_xcr0(args.len() as c_int, argv.as_ptr(), service) }
     }
 
     #[test]
-    fn defer_only_for_protons_env_interpreter() {
-        assert!(defer(&[
-            c"/usr/bin/env",
-            c"python3",
-            c"/Proton-GE Latest/proton",
-            c"waitforexitandrun"
-        ]));
-        assert!(!defer(&[c"python3", c"/ge/proton", c"waitforexitandrun"]));
-        assert!(!defer(&[c"env", c"python3", c"/other/proton-helper"]));
-        assert!(!defer(&[c"env", c"wine", c"proton"]));
-        assert!(!defer(&[c"env", c"python3"]));
+    fn defer_proton_but_arm_the_wine_exec() {
+        let helper = c"/run/pressure-vessel/x86_64-linux-gnu-exec";
+        let proton = c"/Proton-GE Latest/proton";
+        let wine = c"/ge/files/lib/wine/x86_64-unix/wine-preloader";
+        for service in [false, true] {
+            assert!(defer(
+                &[
+                    helper,
+                    c"--compatible-rlimit",
+                    c"--",
+                    proton,
+                    c"waitforexitandrun"
+                ],
+                service
+            ));
+            assert!(defer(
+                &[c"/usr/bin/env", c"python3", proton, c"waitforexitandrun"],
+                service
+            ));
+            assert!(!defer(
+                &[helper, c"--compatible-rlimit", c"--", wine],
+                service
+            ));
+            assert_eq!(
+                defer(
+                    &[c"/usr/bin/python3.13", proton, c"waitforexitandrun"],
+                    service
+                ),
+                service
+            );
+            assert_eq!(
+                defer(
+                    &[c"steam-runtime-launcher-interface-0", c"proton", wine],
+                    service
+                ),
+                service
+            );
+        }
+    }
+
+    #[test]
+    fn defer_both_umu_shim_execs_only_when_launching_proton() {
+        let shim = c"/home/test/.local/share/umu/umu-shim";
+        let proton = c"/Proton-GE Latest/proton";
+        let helper = c"/usr/lib/pressure-vessel/from-host/libexec/steam-runtime-tools-0/x86_64-linux-gnu-exec";
+        for service in [false, true] {
+            assert!(defer(
+                &[
+                    helper,
+                    c"--compatible-rlimit",
+                    c"--",
+                    shim,
+                    proton,
+                    c"waitforexitandrun"
+                ],
+                service
+            ));
+            assert!(defer(
+                &[c"/bin/sh", shim, proton, c"waitforexitandrun"],
+                service
+            ));
+            assert!(defer(&[c"/usr/bin/dash", shim, proton], service));
+            assert!(!defer(
+                &[helper, c"--compatible-rlimit", c"--", shim, c"/bin/wine"],
+                service
+            ));
+            assert!(!defer(&[c"/bin/sh", shim, c"/bin/wine", proton], service));
+            assert!(!defer(&[c"/bin/sh", c"/other-shim", proton], service));
+            assert!(!defer(&[c"/bin/sh", shim], service));
+        }
+    }
+
+    #[test]
+    fn launcher_service_consumes_the_environment_selection() {
+        assert!(proton_service_requested(b"other:proton"));
+        assert!(!proton_service_requested(b"proton-helper"));
+        let launcher = c"/run/pressure-vessel/x86_64-linux-gnu-srt-launcher-service";
+        assert!(defer(
+            &[
+                launcher,
+                c"--exec-fallback",
+                c"--inside-app",
+                c"--session",
+                c"--",
+                c"/bin/wine-preloader",
+                c"/bin/wine"
+            ],
+            false
+        ));
+        assert!(!defer(
+            &[launcher, c"--exec-fallback", c"--", c"other", c"wine"],
+            false
+        ));
+        assert!(!defer(&[launcher, c"--exec-fallback", c"--"], false));
+    }
+
+    #[test]
+    fn unrelated_arguments_do_not_defer() {
+        assert!(!defer(&[c"env", c"python3", c"/other/proton-helper"], true));
+        assert!(!defer(&[c"env", c"wine", c"proton"], true));
+        assert!(!defer(&[c"env", c"python3"], true));
+        assert!(!defer(&[c"python3.fake", c"proton"], true));
     }
 }

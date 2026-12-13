@@ -58,6 +58,14 @@ You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C
 
   The full suite requires a host that exposes UMIP and AVX-512 to the guest. If the guest CPU lacks UMIP, the test reports `XCR0 PASSED, UMIP SKIPPED` when the remaining checks pass. A missing hook on a guest with UMIP still fails the test. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
 
+### Linux 7.4 and Clang LTO
+
+On CachyOS 7.4.0-rc5-2, the kernel can restore user FPU state without
+calling `switch_fpu_return`. On Linux 7.4 and newer with Clang LTO, the module
+uses a kretprobe on `fpregs_restore_userregs` instead. When per-process XCR0
+is needed, the module refuses to load if that probe cannot be registered.
+The kernel log shows `exit=fpregs_restore_userregs` when it is active.
+
 ## How it works
 
 - Exposes `/dev/artitux` (mode `0666`) with both `ioctl` ([artitux_kmod.h](artitux_kmod.h)) and text `read`/`write` interfaces.

@@ -106,9 +106,10 @@ restores the previous copy or prints where it was saved.
 
 For a VBS 2.0 game, Artitux then gives this library set to the Steam Linux
 Runtime container (Steam and umu-based launchers such as Faugus, Lutris and
-Heroic). When Proton starts through `/usr/bin/env python3`, Artitux waits
-until Python starts to request the change. Python keeps its normal CPU
-features. Wine and the game run with `XCR0 = 0x7`.
+Heroic). Artitux defers the change through the umu launcher script and
+Proton so Python and the Steam Runtime launcher service keep their normal
+CPU features on supported launch paths. Wine and the game run with
+`XCR0 = 0x7`. Set `ARTITUX_DEBUG=1` to log the XCR0 values at startup.
 
 - Select a Proton built for generic x86-64, such as Valve's Proton or
   GE-Proton, not a build for x86-64-v4 or znver4.

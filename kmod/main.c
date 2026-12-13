@@ -40,6 +40,7 @@
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <linux/user-return-notifier.h>
+#include <linux/version.h>
 
 #include <asm/cpufeature.h>
 #include <asm/fpu/types.h>
@@ -125,13 +126,28 @@ static bool tp_free_reg;
 static struct ftrace_ops fpu_restore_ops;
 static bool fpu_restore_reg;
 
-/* Return-aware probes (fprobe on CONFIG_FPROBE, else kretprobe) */
-#ifdef CONFIG_FPROBE
+/*
+ * On CachyOS 7.4-rc5 with Clang LTO, arch_exit_work calls
+ * fpregs_restore_userregs directly. The exported switch_fpu_return
+ * wrapper is still traceable but misses these returns. The implementation
+ * has no ftrace site there, so use a kretprobe and fail registration if
+ * the implementation is unavailable. Leave the other probes unchanged.
+ */
+#if defined(CONFIG_LTO_CLANG) && LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define ARTITUX_DIRECT_FPU_RETURN
+#elif defined(CONFIG_FPROBE)
+#define ARTITUX_FPU_FPROBE
+#endif
+
+#ifdef ARTITUX_FPU_FPROBE
 static struct fprobe fp_switch_fpu;
+#else
+static struct kretprobe krp_switch_fpu;
+#endif
+#ifdef CONFIG_FPROBE
 static struct fprobe fp_xstate_prctl;
 static struct fprobe fp_umip;
 #else
-static struct kretprobe krp_switch_fpu;
 static struct kretprobe krp_xstate_prctl;
 static struct kretprobe krp_umip;
 #endif
@@ -200,7 +216,7 @@ module_param_cb(umip_fixups, &umip_fixups_ops, NULL, 0444);
 static int param_get_switch_fpu_missed(char *buf, const struct kernel_param *kp)
 {
 	unsigned long missed = 0;
-#ifdef CONFIG_FPROBE
+#ifdef ARTITUX_FPU_FPROBE
 	missed = fp_switch_fpu.nmissed;
 #else
 	missed = krp_switch_fpu.nmissed;
@@ -718,6 +734,9 @@ static void umip_on_exit(unsigned long retval, const struct umip_probe_data *dat
 #define FP_SET_ARG1(r, v) do { (r)->si = (v); } while (0)
 #endif
 
+#endif
+
+#ifdef ARTITUX_FPU_FPROBE
 static int fp_switch_fpu_entry(struct fprobe *fp, unsigned long entry_ip,
 			       unsigned long ret_ip, FP_REGS_TYPE *regs,
 			       void *entry_data)
@@ -731,7 +750,20 @@ static void fp_switch_fpu_exit(struct fprobe *fp, unsigned long entry_ip,
 {
 	switch_fpu_on_exit();
 }
+#else
+static int krp_switch_fpu_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	return switch_fpu_on_entry();
+}
 
+static int krp_switch_fpu_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	switch_fpu_on_exit();
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_FPROBE
 static int fp_xstate_prctl_entry(struct fprobe *fp, unsigned long entry_ip,
 				 unsigned long ret_ip, FP_REGS_TYPE *regs,
 				 void *entry_data)
@@ -771,17 +803,6 @@ static void fp_umip_exit(struct fprobe *fp, unsigned long entry_ip,
 }
 
 #else /* !CONFIG_FPROBE: kretprobe fallback */
-
-static int krp_switch_fpu_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	return switch_fpu_on_entry();
-}
-
-static int krp_switch_fpu_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	switch_fpu_on_exit();
-	return 0;
-}
 
 static int krp_xstate_prctl_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -1214,7 +1235,7 @@ static int register_xcr0_hooks(void)
 	}
 	fpu_restore_reg = true;
 
-#ifdef CONFIG_FPROBE
+#ifdef ARTITUX_FPU_FPROBE
 	fp_switch_fpu.entry_handler = fp_switch_fpu_entry;
 	fp_switch_fpu.exit_handler = fp_switch_fpu_exit;
 	switch_fpu_sym = "switch_fpu_return";
@@ -1232,22 +1253,18 @@ static int register_xcr0_hooks(void)
 		return ret;
 	}
 	probe_switch_fpu_reg = true;
-
-	fp_xstate_prctl.entry_handler = fp_xstate_prctl_entry;
-	fp_xstate_prctl.exit_handler = fp_xstate_prctl_exit;
-	fp_xstate_prctl.entry_data_size = sizeof(struct xstate_prctl_data);
-	ret = register_fprobe(&fp_xstate_prctl, "fpu_xstate_prctl", NULL);
-	if (ret)
-		pr_debug("artitux_kmod: fpu_xstate_prctl hook skipped (%d)\n", ret);
-	else
-		probe_xstate_prctl_reg = true;
+#else
+#ifdef ARTITUX_DIRECT_FPU_RETURN
+	switch_fpu_sym = "fpregs_restore_userregs";
 #else
 	switch_fpu_sym = "switch_fpu_return";
+#endif
 	krp_switch_fpu.kp.symbol_name = switch_fpu_sym;
 	krp_switch_fpu.entry_handler = krp_switch_fpu_entry;
 	krp_switch_fpu.handler = krp_switch_fpu_exit;
 	krp_switch_fpu.maxactive = 256;
 	ret = register_kretprobe(&krp_switch_fpu);
+#ifndef ARTITUX_DIRECT_FPU_RETURN
 	if (ret) {
 		memset(&krp_switch_fpu, 0, sizeof(krp_switch_fpu));
 		switch_fpu_sym = "fpregs_restore_userregs";
@@ -1257,13 +1274,25 @@ static int register_xcr0_hooks(void)
 		krp_switch_fpu.maxactive = 256;
 		ret = register_kretprobe(&krp_switch_fpu);
 	}
+#endif
 	if (ret) {
-		pr_err("artitux_kmod: register_kretprobe(switch_fpu_return/fpregs_restore_userregs) failed: %d\n",
-		       ret);
+		pr_err("artitux_kmod: register_kretprobe(%s) failed: %d\n",
+		       switch_fpu_sym, ret);
 		return ret;
 	}
 	probe_switch_fpu_reg = true;
+#endif
 
+#ifdef CONFIG_FPROBE
+	fp_xstate_prctl.entry_handler = fp_xstate_prctl_entry;
+	fp_xstate_prctl.exit_handler = fp_xstate_prctl_exit;
+	fp_xstate_prctl.entry_data_size = sizeof(struct xstate_prctl_data);
+	ret = register_fprobe(&fp_xstate_prctl, "fpu_xstate_prctl", NULL);
+	if (ret)
+		pr_debug("artitux_kmod: fpu_xstate_prctl hook skipped (%d)\n", ret);
+	else
+		probe_xstate_prctl_reg = true;
+#else
 	krp_xstate_prctl.kp.symbol_name = "fpu_xstate_prctl";
 	krp_xstate_prctl.entry_handler = krp_xstate_prctl_entry;
 	krp_xstate_prctl.handler = krp_xstate_prctl_exit;
@@ -1362,10 +1391,6 @@ static void cleanup_all(void)
 		unregister_fprobe(&fp_xstate_prctl);
 		probe_xstate_prctl_reg = false;
 	}
-	if (probe_switch_fpu_reg) {
-		unregister_fprobe(&fp_switch_fpu);
-		probe_switch_fpu_reg = false;
-	}
 #else
 	if (probe_umip_reg) {
 		unregister_kretprobe(&krp_umip);
@@ -1375,11 +1400,15 @@ static void cleanup_all(void)
 		unregister_kretprobe(&krp_xstate_prctl);
 		probe_xstate_prctl_reg = false;
 	}
+#endif
 	if (probe_switch_fpu_reg) {
+#ifdef ARTITUX_FPU_FPROBE
+		unregister_fprobe(&fp_switch_fpu);
+#else
 		unregister_kretprobe(&krp_switch_fpu);
+#endif
 		probe_switch_fpu_reg = false;
 	}
-#endif
 
 	if (fpu_restore_reg) {
 		unregister_ftrace_function(&fpu_restore_ops);
@@ -1509,5 +1538,5 @@ module_exit(artitux_kmod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Lumice <89531268+Lumice@users.noreply.github.com>");
-MODULE_VERSION("0.1.4");
+MODULE_VERSION("0.1.5");
 MODULE_DESCRIPTION("Per-process lazy XCR0=7 and UMIP SGDT/SIDT fixup for Artitux");

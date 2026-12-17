@@ -93,8 +93,9 @@ once:
 ~/.local/bin/artitux --sysroot
 ```
 
-It downloads about 1 GB of packages (glibc, Mesa, the Vulkan drivers, and their
-32-bit versions), checks their signatures with `archlinux-keyring`, and stores
+It downloads generic Arch packages for glibc, Mesa and Vulkan,
+including 32-bit libraries and their dependencies. It checks package
+signatures with `archlinux-keyring` and stores
 them in `~/.local/share/artitux/sysroot`. It needs no root rights. With an
 NVIDIA GPU it also copies your installed NVIDIA driver files, so run it again
 after every NVIDIA driver update. `artitux --check` and the launcher remind you.
@@ -113,9 +114,16 @@ CPU features on supported launch paths. Wine and the game run with
 
 - Select a Proton built for generic x86-64, such as Valve's Proton or
   GE-Proton, not a build for x86-64-v4 or znver4.
-- Host libraries preloaded by path (for example from `gamemoderun`) are left
-  out for these games. MangoHud and other Vulkan layers installed in `/usr`
-  are not available to them.
+- For MangoHud, run `ARTITUX_SYSROOT_PACKAGES=mangohud artitux --sysroot` once.
+  Enable MangoHud in Faugus or set `MANGOHUD=1`. Artitux uses the generic
+  Vulkan layer and skips the host MangoHud OpenGL preload. This supports
+  Vulkan games, including games using DXVK or vkd3d-proton.
+- For extra generic libraries, set `ARTITUX_SYSROOT_PACKAGES` to a
+  space-separated list of Arch package names. Rebuilds remember the list.
+  Include `mangohud` in the list to keep it. Set the value to an empty string to clear it.
+  Include the matching `lib32-` packages if needed. Pacman resolves dependencies.
+  The Steam Runtime chooses which libraries to import. Adding a package
+  does not automatically make every host wrapper or preload compatible.
 - `ARTITUX_SYSROOT=0` turns this off for one game.
 
 Option 2 does not help on these systems: turning AVX-512 off for the whole

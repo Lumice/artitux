@@ -1,5 +1,9 @@
 name: Check
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -14,6 +18,7 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
       - run: cargo xtask build
       - run: bash tests/launcher.sh target/runtime/Artitux.so
+      - run: bash tests/dkms.sh
       - run: readelf -W --version-info target/runtime/Artitux.so
       - name: Component lint configurations
         run: |
@@ -49,3 +54,13 @@ jobs:
           gcc -m32 -nostdlib -static -fno-pie -no-pie -ffreestanding \
             -fno-stack-protector -fno-asynchronous-unwind-tables \
             -O2 -Wall -Wextra kmod/tests/ia32_sig_test.c -o /tmp/ia32_sig_test
+
+      - name: Exercise UMIP under software emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio linux-image-generic linux-headers-generic
+          kernel=$(ls /boot/vmlinuz-*-generic | sort -V | tail -1)
+          test -n "$kernel"
+          sudo install -m 0644 "$kernel" "$RUNNER_TEMP/guest-kernel"
+          make -C kmod clean
+          ARTITUX_VM_MODE=umip KERNEL="$RUNNER_TEMP/guest-kernel" make -C kmod KREL="${kernel#/boot/vmlinuz-}" vm-test

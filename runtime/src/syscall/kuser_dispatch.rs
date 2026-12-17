@@ -127,16 +127,17 @@ unsafe fn dispatcher_target_for_process(
         return original;
     }
     let trap_rsp = entry_rsp.saturating_add(8);
-    super::artifact_flags::retire(trap_rsp);
 
     // Replaying every counter read via SIGSYS stalls combat in South Park
     // (#11). Only the resolved Wine export takes this shortcut, even when
     // another stub uses the same service number.
     if qpc != 0 && stub_for_return(return_address) == Some(qpc) {
+        super::artifact_flags::retire(trap_rsp);
         return original;
     }
 
     let Some(raw) = find_artifact_wine_syscall(return_address, service) else {
+        super::artifact_flags::retire(trap_rsp);
         return original;
     };
     let trap_rip = raw.saturating_add(2);
@@ -178,9 +179,9 @@ unsafe fn dispatcher_target_for_frame(
     }
 }
 
-/// Private stacks for the bridge's Rust selector, one slot per Windows thread
-/// id (`TEB.ClientId.UniqueThread`, a multiple of four). The first word of a
-/// slot is a spin lock, so two threads that share a slot only serialize. The
+/// Each thread starts at a slot derived from its Windows thread id. If
+/// occupied, probe the next slot so a preempted owner cannot block a
+/// colliding thread while another stack is available. The
 /// array lives in `.bss`, so only the pages a thread actually uses are ever
 /// committed.
 const BRIDGE_STACK_SLOTS: usize = 1024;
@@ -217,16 +218,18 @@ unsafe extern "C" fn dispatcher_bridge() {
         // never touches user stack on Windows. All registers are already saved
         // in the frame, so RAX and R15 are free (R15 is callee-saved and holds
         // the stack slot across the call).
-        "lea r15, [rip + {stacks}]",
         "mov rax, gs:[0x48]",
         "shr rax, 2",
         "and eax, {slot_mask}",
         "shl rax, {slot_shift}",
-        "add r15, rax",
         "3:",
+        "lea r15, [rip + {stacks}]",
+        "add r15, rax",
         "lock bts dword ptr [r15], 0",
         "jnc 4f",
         "pause",
+        "add eax, {slot_size}",
+        "and eax, {offset_mask}",
         "jmp 3b",
         "4:",
         "lea rsp, [r15 + {slot_size}]",
@@ -274,6 +277,7 @@ unsafe extern "C" fn dispatcher_bridge() {
         target = sym dispatcher_target,
         stacks = sym BRIDGE_STACKS,
         slot_mask = const BRIDGE_STACK_SLOTS - 1,
+        offset_mask = const (BRIDGE_STACK_SLOTS - 1) << BRIDGE_STACK_SHIFT,
         slot_shift = const BRIDGE_STACK_SHIFT,
         slot_size = const 1usize << BRIDGE_STACK_SHIFT,
         clear_flags = const -0x882i32,
@@ -431,7 +435,7 @@ pub(super) fn install() -> bool {
 mod tests {
     #[cfg(all(feature = "artifact", not(miri)))]
     struct WineCallStub {
-        code: Box<[u8; 256]>,
+        code: Box<[u8; 4096]>,
         stack: Box<[u64; 2]>,
     }
 
@@ -442,7 +446,7 @@ mod tests {
         const ORIGINAL: u64 = 0x1122_3344_5566;
 
         fn new() -> Self {
-            let mut code = Box::new([0x90; 256]);
+            let mut code = Box::new([0x90; 4096]);
             code[Self::START..Self::START + 32].copy_from_slice(&[
                 0x4c, 0x8b, 0xd1, 0xb8, 0x46, 0x02, 0x00, 0x00, 0xf6, 0x04, 0x25, 0x08, 0x03, 0xfe,
                 0x7f, 0x01, 0x75, 0x03, 0x0f, 0x05, 0xc3, 0xeb, 0x01, 0xc3, 0xff, 0x14, 0x25, 0x00,
@@ -616,11 +620,11 @@ mod tests {
     fn artifact_ordinary_bypass_machine_bridge_preserves_real_outcome_flags_and_stack() {
         const CHILD: &str = "ARTITUX_UNIT_ORDINARY_BYPASS_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env(CHILD, "1")
                 .args(["--exact", "syscall::kuser_dispatch::tests::artifact_ordinary_bypass_machine_bridge_preserves_real_outcome_flags_and_stack", "--test-threads=1"])
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
         let mut teb = [0u64; 0x80];
@@ -675,9 +679,39 @@ mod tests {
     #[cfg(all(feature = "artifact", not(miri)))]
     #[test]
     fn only_the_resolved_wine_counter_uses_the_original_dispatcher() {
-        let clock = WineCallStub::new();
+        let mut clock = WineCallStub::new();
         let other = WineCallStub::new();
-        let qpc = clock.code.as_ptr() as u64 + WineCallStub::START as u64;
+        let image = &mut clock.code;
+        image[..128].fill(0);
+        image[160..].fill(0);
+        image[..2].copy_from_slice(b"MZ");
+        image[60..64].copy_from_slice(&0x100u32.to_le_bytes());
+        image[0x100..0x106].copy_from_slice(b"PE\0\0\x64\x86");
+        image[0x118..0x11a].copy_from_slice(b"\x0b\x02");
+        for (at, value) in [
+            (0x150, 4096u32),
+            (0x188, 0x200),
+            (0x18c, 40),
+            (0x20c, 0x300),
+            (0x214, 1),
+            (0x218, 2),
+            (0x21c, 0x340),
+            (0x220, 0x350),
+            (0x224, 0x360),
+            (0x340, WineCallStub::START as u32),
+            (0x350, 4094),
+            (0x354, 4068),
+        ] {
+            image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        image[0x300..0x30a].copy_from_slice(b"ntdll.dll\0");
+        image[4094..].copy_from_slice(b"A\0");
+        let base = image.as_ptr() as usize;
+        assert_eq!(crate::artifact_loader::resolve_wine_qpc(base), 0);
+        image[4068..4094].copy_from_slice(b"NtQueryPerformanceCounter\0");
+        std::hint::black_box(&image);
+        let qpc = crate::artifact_loader::resolve_wine_qpc(base) as u64;
+        assert_eq!(qpc, (base + WineCallStub::START) as u64);
         let select = |stub: &WineCallStub| {
             stub.select_with_clock(WineCallStub::SERVICE, WineCallStub::ORIGINAL, true, qpc)
         };
@@ -1032,9 +1066,21 @@ mod tests {
     fn bridge_selector_runs_off_the_callers_stack() {
         // The bridge reads the Windows thread id from gs:[0x48], so give this
         // thread a fake TEB. GS is per-thread and unused by the test harness.
-        let result = std::thread::spawn(|| {
+        // Occupy the last slot so the selector must wrap to the first.
+        // Release on timeout too, so a regression fails instead of hanging.
+        let last = super::BRIDGE_STACK_SLOTS - 1;
+        let lock = unsafe {
+            &*core::ptr::addr_of!(super::BRIDGE_STACKS)
+                .cast::<u8>()
+                .add(last << super::BRIDGE_STACK_SHIFT)
+                .cast::<core::sync::atomic::AtomicU32>()
+        };
+        use core::sync::atomic::Ordering;
+        assert_eq!(lock.swap(1, Ordering::SeqCst), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
             let mut teb = [0u64; 0x20];
-            teb[0x48 / 8] = 0x154;
+            teb[0x48 / 8] = (last * 4) as u64;
             assert_eq!(
                 unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001i64, teb.as_mut_ptr()) },
                 0
@@ -1077,17 +1123,19 @@ mod tests {
             let lock_released = unsafe {
                 core::ptr::addr_of!(super::BRIDGE_STACKS)
                     .cast::<u32>()
-                    .add((0x154 / 4) << 13)
                     .read_volatile()
             };
             assert_eq!(
                 unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001i64, 0usize) },
                 0
             );
+            let _ = tx.send(());
             (untouched, lock_released)
-        })
-        .join()
-        .unwrap();
+        });
+        let completed = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(lock.swap(0, Ordering::SeqCst), 1);
+        let result = worker.join().unwrap();
+        completed.expect("selector stalled on a busy slot");
         assert_eq!(
             result.0, 1,
             "the caller's stack below the frame was written"

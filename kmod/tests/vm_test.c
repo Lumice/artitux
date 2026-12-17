@@ -220,11 +220,42 @@ static int run_umip_only_worker(uint64_t host_xcr0)
 	return failures ? 1 : 0;
 }
 
+static void test_irq_fpu(uint64_t expected)
+{
+	cpu_set_t saved;
+	if (sched_getaffinity(0, sizeof(saved), &saved) != 0) {
+		CHECK(false, "getaffinity failed");
+		return;
+	}
+	pin_cpu(0);
+	int fd = open("/irq_fpu.ko", O_RDONLY);
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0) != 0) {
+		CHECK(false, "load IRQ fixture: %s", strerror(errno));
+	} else {
+		uint64_t actual = expected;
+		for (unsigned i = 0; i < 30000000; ++i) {
+			actual = read_xcr0();
+			if (actual != expected)
+				break;
+		}
+		long hits = read_sysfs_long("/sys/module/irq_fpu/parameters/hits");
+		printf("IRQ FPU: hits=%ld expected=%#llx actual=%#llx\n", hits,
+		       (unsigned long long)expected, (unsigned long long)actual);
+		CHECK(hits > 0 && actual == expected, "softirq FPU return");
+		CHECK(syscall(SYS_delete_module, "irq_fpu", O_NONBLOCK) == 0, "IRQ fixture unload");
+	}
+	if (fd >= 0)
+		close(fd);
+	CHECK(sched_setaffinity(0, sizeof(saved), &saved) == 0, "restore affinity");
+}
+
 static int run_xcr0_worker(uint64_t host_xcr0)
 {
 	int fd;
 	uint64_t x = read_xcr0();
 	CHECK(x == 7, "xcr0 worker initial XCR0=0x%llx expected 0x7", (unsigned long long)x);
+
+	test_irq_fpu(7);
 
 	/* arch_prctl XCOMP checks */
 	uint64_t supp = 0, perm = 0;
@@ -425,7 +456,8 @@ static int load_module(void)
 
 int main(int argc, char **argv)
 {
-	if (argc > 1) {
+	bool umip_only = argc == 2 && !strcmp(argv[1], "--umip-only");
+	if (argc > 1 && !umip_only) {
 		if (argc != 4 || strcmp(argv[1], "--worker") != 0) {
 			fprintf(stderr, "Usage: %s --worker {umip-only|xcr0-test} HOST_XCR0\n", argv[0]);
 			return 2;
@@ -465,7 +497,8 @@ int main(int argc, char **argv)
 	bool has_pku = !!(host_xcr0 & (1ULL << 9));
 	printf("INFO: guest boot XCR0 = 0x%llx (PKU=%d), CPUs = %ld\n",
 	       (unsigned long long)host_xcr0, has_pku, sysconf(_SC_NPROCESSORS_ONLN));
-	CHECK((host_xcr0 & 0xe0) == 0xe0, "VM guest lacks AVX-512 (xcr0=0x%llx)",
+	CHECK(!umip_only || umip, "software guest lacks UMIP");
+	CHECK(umip_only || (host_xcr0 & 0xe0) == 0xe0, "VM guest lacks AVX-512 (xcr0=0x%llx)",
 	      (unsigned long long)host_xcr0);
 
 	CHECK(load_module() == 0, "finit_module failed: %s", strerror(errno));
@@ -483,17 +516,22 @@ int main(int argc, char **argv)
 	       info.abi_version, info.capabilities, (unsigned long long)info.host_xcr0);
 	CHECK(info.abi_version == ARTITUX_KMOD_ABI_VERSION, "bad abi version");
 	CHECK(info.host_xcr0 == host_xcr0, "host_xcr0 mismatch");
-	CHECK(info.capabilities & ARTITUX_CAP_XCR0_HOOK, "XCR0 hook not active");
+	if (!umip_only)
+		CHECK(info.capabilities & ARTITUX_CAP_XCR0_HOOK, "XCR0 hook not active");
 	if (umip)
 		CHECK(info.capabilities & ARTITUX_CAP_UMIP_HOOK, "UMIP hook not active");
 
-	CHECK(try_avx512_insn(), "unrestricted process AVX-512 failed");
+	if (!umip_only)
+		CHECK(try_avx512_insn(), "unrestricted process AVX-512 failed");
 	if (umip)
 		CHECK(read_sgdt_stack() == 0x0000, "unrestricted sgdt should be 0x0000 (got 0x%04x)",
 		      read_sgdt_stack());
 
 	char hx_str[32];
 	snprintf(hx_str, sizeof(hx_str), "0x%llx", (unsigned long long)host_xcr0);
+
+	if (!umip_only)
+		test_irq_fpu(host_xcr0);
 
 	/* Test 1: UMIP-only worker (must keep AVX-512!) */
 	pid_t p1 = fork();
@@ -509,6 +547,16 @@ int main(int argc, char **argv)
 	int w1 = 0;
 	waitpid(p1, &w1, 0);
 	CHECK(WIFEXITED(w1) && WEXITSTATUS(w1) == 0, "umip-only worker failed (status=%d)", w1);
+
+	if (umip_only) {
+		CHECK(read_sysfs_long("/sys/module/artitux_kmod/parameters/umip_fixups") > 0,
+		      "no UMIP fixups observed");
+		CHECK(check_kmsg_clean(), "kernel warnings/errors found in dmesg");
+		printf("=== VM TEST RESULT: UMIP %s ===\n", failures ? "FAILED" : "PASSED");
+		fflush(stdout);
+		reboot(RB_POWER_OFF);
+		return failures ? 1 : 0;
+	}
 
 	/* Test 2: Concurrent unrestricted AVX-512 + PKRU stressor + XCR0=7+UMIP torture worker */
 	pid_t stress = fork();
@@ -585,13 +633,15 @@ int main(int argc, char **argv)
 	long tracked = read_sysfs_long("/sys/module/artitux_kmod/parameters/tracked_tasks");
 	long act_xcr0 = read_sysfs_long("/sys/module/artitux_kmod/parameters/active_xcr0_tasks");
 	long missed = read_sysfs_long("/sys/module/artitux_kmod/parameters/switch_fpu_missed");
+	long unhandled = read_sysfs_long("/sys/module/artitux_kmod/parameters/unhandled_returns");
 	long umip_cnt = read_sysfs_long("/sys/module/artitux_kmod/parameters/umip_fixups");
 	long sw_cnt = read_sysfs_long("/sys/module/artitux_kmod/parameters/xcr0_switches");
-	printf("INFO: tracked=%ld active_xcr0=%ld missed=%ld umip_fixups=%ld xcr0_switches=%ld\n",
-	       tracked, act_xcr0, missed, umip_cnt, sw_cnt);
+	printf("INFO: tracked=%ld active_xcr0=%ld missed=%ld unhandled=%ld umip_fixups=%ld xcr0_switches=%ld\n",
+	       tracked, act_xcr0, missed, unhandled, umip_cnt, sw_cnt);
 	CHECK(tracked == 0, "tracked_tasks leaked: %ld", tracked);
 	CHECK(act_xcr0 == 0, "active_xcr0_tasks leaked: %ld", act_xcr0);
 	CHECK(missed == 0, "switch_fpu_missed non-zero: %ld", missed);
+	CHECK(unhandled == 0, "unhandled FPU returns or missing counter: %ld", unhandled);
 	CHECK(read_sysfs_long("/sys/module/artitux_kmod/parameters/policy_failures") == 0,
 	      "policy allocation failed or counter unavailable");
 	if (umip)

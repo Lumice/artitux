@@ -86,11 +86,30 @@ same_sources() {
     cmp -s "$src/dkms.conf" "$work/previous.conf" || return 1
     for file in "${files[@]}"; do cmp -s "$file" "$src/$file" || return 1; done
 }
+# Disk state alone cannot establish that a previous busy upgrade took effect.
+check_live_module() {
+    [[ $kernel == "$(uname -r)" ]] || return 0
+    local field disk live
+    for field in srcversion version; do
+        live=$(cat "/sys/module/artitux_kmod/$field" 2>/dev/null) || live=
+        disk=$(modinfo -k "$kernel" -F "$field" artitux_kmod 2>/dev/null) || disk=
+        [[ -n $live && -n $disk ]] || continue
+        if [[ $live != "$disk" ]]; then
+            echo "artitux_kmod: loaded $field $live differs from installed $disk. Reload after tracked games exit or reboot." >&2
+        elif [[ $field == version ]]; then
+            echo "artitux_kmod: matching version but srcversion unavailable. Reload or reboot after a rebuild." >&2
+        fi
+        return 0
+    done
+    echo "artitux_kmod: cannot verify loaded build. Reload or reboot after an upgrade." >&2
+}
+
 if same_sources; then
     status=$(dkms status -m "$name" -v "$previous" "${target[@]}")
     if [[ $status != *"Differences between built and installed modules"* &&
           $status != *"Built modules are missing"* ]] &&
        { [[ $kernel != "$(uname -r)" || -d /sys/module/artitux_kmod ]] || modprobe artitux_kmod; }; then
+        check_live_module
         touch "$source_root/$name-$previous/.artitux-approved"
         mv -T "$autoload_tmp" /etc/modules-load.d/artitux.conf
         exit 0

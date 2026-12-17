@@ -229,10 +229,12 @@ pub(crate) fn import_slot(base: usize, dll: &[u8], name: &[u8]) -> Option<usize>
                 continue;
             }
             let by_name = (entry as usize).checked_add(2)?;
-            if by_name.checked_add(64)? > size {
+            if by_name.checked_add(name.len())? > size {
                 continue;
             }
-            if read::<64>(base.checked_add(by_name)?)?[..name.len()] == *name {
+            let mut candidate = [0; 64];
+            let candidate = &mut candidate[..name.len()];
+            if read_slice(base.checked_add(by_name)?, candidate) && candidate == name {
                 return base.checked_add(first + slot * 8);
             }
         }
@@ -248,11 +250,12 @@ pub(crate) fn export(base: usize, dll: &[u8], name: &[u8]) -> Option<usize> {
     }
     let dir = read::<40>(base.checked_add(directory)?)?;
     let dll_at = word(&dir, 12)?;
-    if dll_at.checked_add(32)? > size || dll.len() > 32 {
+    if dll_at.checked_add(dll.len())? > size || dll.len() > 32 {
         return None;
     }
-    let actual = read::<32>(base.checked_add(dll_at)?)?;
-    if !actual[..dll.len()].eq_ignore_ascii_case(dll) {
+    let mut actual = [0; 32];
+    let actual = &mut actual[..dll.len()];
+    if !read_slice(base.checked_add(dll_at)?, actual) || !actual.eq_ignore_ascii_case(dll) {
         return None;
     }
     let functions = word(&dir, 20)?;
@@ -276,10 +279,14 @@ pub(crate) fn export(base: usize, dll: &[u8], name: &[u8]) -> Option<usize> {
     }
     for index in 0..names {
         let rva = u32::from_le_bytes(read::<4>(base.checked_add(nt + index * 4)?)?) as usize;
-        if rva.checked_add(64)? > size {
-            return None;
+        // A shorter, unrelated export can end at the image boundary.
+        // Never require padding beyond the requested NUL-terminated name.
+        if rva.checked_add(name.len())? > size {
+            continue;
         }
-        if &read::<64>(base.checked_add(rva)?)?[..name.len()] != name {
+        let mut candidate = [0; 64];
+        let candidate = &mut candidate[..name.len()];
+        if !read_slice(base.checked_add(rva)?, candidate) || candidate != name {
             continue;
         }
         let ordinal = u16::from_le_bytes(read::<2>(base.checked_add(ot + index * 2)?)?) as usize;
@@ -766,12 +773,12 @@ mod tests {
     #[test]
     fn resolver_observer_retains_ntdll_header_before_wine_claims_sigill() {
         if std::env::var_os("ARTITUX_OWNED_RESOLVER_EARLY_MAP_CHILD").is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env("ARTITUX_OWNED_RESOLVER_EARLY_MAP_CHILD", "1")
                 .env("ARTITUX_RESOLVER_BRIDGE", "1")
                 .args(["--exact", "resolver::tests::resolver_observer_retains_ntdll_header_before_wine_claims_sigill", "--test-threads=1"])
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
         use std::os::fd::AsRawFd;
@@ -962,7 +969,7 @@ mod tests {
     fn bridge_disabled_unwind_fallback_registers_single_function_in_fresh_process() {
         const CHILD: &str = "ARTITUX_OWNED_BRIDGE_DISABLED_UNWIND_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env(CHILD, "1")
                 .env("ARTITUX_RESOLVER_BRIDGE", "0")
                 .args([
@@ -970,9 +977,8 @@ mod tests {
                     "resolver::tests::bridge_disabled_unwind_fallback_registers_single_function_in_fresh_process",
                     "--test-threads=1",
                 ])
-                .status()
-                .unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
         assert!(!crate::config::resolver_bridge_enabled());

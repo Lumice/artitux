@@ -96,3 +96,21 @@ pub mod hooks;
 pub mod registry;
 #[cfg(feature = "syscall")]
 pub mod syscall;
+
+/// libtest exits successfully even when a stale --exact filter runs nothing.
+#[cfg(all(
+    test,
+    not(miri),
+    feature = "cpuid",
+    feature = "kuser",
+    feature = "syscall"
+))]
+fn assert_one_test(output: std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "child test {:?}: {stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

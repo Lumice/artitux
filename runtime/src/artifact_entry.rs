@@ -25,18 +25,25 @@ pub unsafe extern "C" fn artitux_artifact_prepare() -> libc::c_int {
                 InitializeError::NotWineThread => libc::EINVAL,
                 InitializeError::Busy => libc::EBUSY,
                 InitializeError::Dispatcher => libc::EIO,
-                InitializeError::Provider(error) => match error {
-                    PrepareError::System(code)
-                    | PrepareError::Worker(code)
-                    | PrepareError::Rollback(code) => code,
-                    PrepareError::UnsupportedPageSize => libc::EOPNOTSUPP,
-                    PrepareError::Busy => libc::EBUSY,
-                    PrepareError::IncoherentClock => libc::EAGAIN,
-                    PrepareError::WorkerTimeout => libc::ETIMEDOUT,
-                    PrepareError::InvalidWineMapping | PrepareError::InvalidDispatchMapping => {
-                        libc::EINVAL
+                InitializeError::Provider(error) => {
+                    match error {
+                        PrepareError::System(code)
+                        | PrepareError::Worker(code)
+                        | PrepareError::Rollback(code) => code,
+                        PrepareError::UnsupportedPageSize => libc::EOPNOTSUPP,
+                        PrepareError::Busy => libc::EBUSY,
+                        PrepareError::IncoherentClock => libc::EAGAIN,
+                        PrepareError::WorkerTimeout => libc::ETIMEDOUT,
+                        PrepareError::InvalidWineMapping => {
+                            crate::artifact_loader::note(c"unsupported Wine shared user data mapping (expected wine-mapping)");
+                            libc::EINVAL
+                        }
+                        PrepareError::InvalidDispatchMapping => {
+                            crate::artifact_loader::note(c"unsupported Wine dispatcher mapping");
+                            libc::EINVAL
+                        }
                     }
-                },
+                }
             };
             -code
         }

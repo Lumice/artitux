@@ -7,13 +7,21 @@ on:
 permissions:
   contents: write
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
   build-and-release:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: rustup toolchain install stable --profile minimal
+      - name: Verify release tag and installer agree
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)
+          test "v$version" = "$GITHUB_REF_NAME"
+          grep -Fq 'ARTITUX_VERSION:-'"$GITHUB_REF_NAME"'}' install.sh
       - run: cargo xtask build
       - run: bash tests/launcher.sh target/runtime/Artitux.so
       - run: readelf -W --version-info target/runtime/Artitux.so

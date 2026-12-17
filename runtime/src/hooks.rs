@@ -734,7 +734,7 @@ mod resolver_tests {
     #[test]
     fn resolver_opt_out_leaves_sigill_unclaimed() {
         if std::env::var_os("ARTITUX_OWNED_RESOLVER_OPT_OUT_CHILD").is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env("ARTITUX_OWNED_RESOLVER_OPT_OUT_CHILD", "1")
                 .env("ARTITUX_RESOLVER_BRIDGE", "0")
                 .args([
@@ -742,9 +742,9 @@ mod resolver_tests {
                     "hooks::resolver_tests::resolver_opt_out_leaves_sigill_unclaimed",
                     "--test-threads=1",
                 ])
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            crate::assert_one_test(output);
             return;
         }
         assert!(!crate::config::resolver_bridge_enabled());
@@ -757,12 +757,12 @@ mod resolver_tests {
         // The subprocess rereads opt-in configuration before any handlers.
         // Do not change process-wide signal state in the parent's test runner.
         if std::env::var_os("ARTITUX_OWNED_RESOLVER_SIGNAL_CHILD").is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env("ARTITUX_OWNED_RESOLVER_SIGNAL_CHILD", "1")
                 .env("ARTITUX_RESOLVER_BRIDGE", "1")
                 .args(["--exact", "hooks::resolver_tests::resolver_unfamiliar_sigill_reaches_saved_handler_and_preserves_errno", "--test-threads=1"])
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
         assert!(crate::config::resolver_bridge_enabled());
@@ -798,11 +798,11 @@ mod resolver_tests {
     fn resolver_sigill_query_restore_preserves_logical_handler() {
         const CHILD: &str = "ARTITUX_OWNED_RESOLVER_QUERY_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .env(CHILD, "1").env("ARTITUX_RESOLVER_BRIDGE", "1")
                 .args(["--exact", "hooks::resolver_tests::resolver_sigill_query_restore_preserves_logical_handler", "--test-threads=1"])
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
         unsafe extern "C" fn temporary(_: c_int, _: *mut siginfo_t, _: *mut c_void) {}

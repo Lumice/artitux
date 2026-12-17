@@ -166,6 +166,8 @@ pub(super) fn reserve(stack: u64, rip: u64) -> bool {
         unsafe { (*head).owner_pid.store(pid, Ordering::Release) };
     }
 
+    // Reuse the ownership check above instead of a second TLS and PID lookup.
+    retire_blocks(head, stack);
     let mut block = head;
     loop {
         let current = unsafe { &*block };

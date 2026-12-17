@@ -24,6 +24,10 @@ mangohud /home/USERNAME/.local/bin/artitux %command%
 MANGOHUD=1 /home/USERNAME/.local/bin/artitux %command%
 ```
 
+For VBS 2.0 with a [sysroot](vbs-2.0.md#systems-built-for-avx-512-cachyos-znver4-and-v4),
+run `ARTITUX_SYSROOT_PACKAGES=mangohud artitux --sysroot` once. Use the Faugus MangoHud checkbox or
+`MANGOHUD=1` for Vulkan. The host OpenGL shim can crash on AVX-512 systems.
+
 With Gamescope, put `artitux` before Gamescope so it stays loaded:
 
 ```text
@@ -58,13 +62,16 @@ The installer checks the library format and tests that it loads before
 replacing your installation. For releases after v1.1.6 it also compares the
 download size and SHA-256 checksum with `Artitux.so.manifest` from the same
 release. If `artitux --check` reports a checksum mismatch, reinstall to get
-a matching launcher and library.
+a matching launcher and library. The wrapper points to a specific library
+under `~/.local/share/artitux/releases/`. Direct preload users can keep using
+`~/.local/share/artitux/Artitux.so`, which links to the current build.
+The installer uses `flock` to serialize concurrent updates.
 
 To install a specific release, set `ARTITUX_VERSION`. Replace `vX.Y.Z` with a
 published release tag:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Lumice/artitux/main/install.sh | env ARTITUX_VERSION=vX.Y.Z bash
+curl -fsSL https://raw.githubusercontent.com/Lumice/artitux/vX.Y.Z/install.sh | env ARTITUX_VERSION=vX.Y.Z bash
 ```
 
 The installer writes `~/.local/bin/artitux` and

@@ -583,6 +583,21 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn fault_handler_advances_when_instruction_is_not_patchable() {
+        // A previous test's executable page can be unmapped and reused here.
+        // The site cache outlives that page, so locking alone cannot give
+        // this fallback test a cold cache.
+        const CHILD: &str = "ARTITUX_INT2E_FALLBACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "syscall::int2e::tests::fault_handler_advances_when_instruction_is_not_patchable",
+                ])
+                .output().unwrap();
+            crate::assert_one_test(output);
+            return;
+        }
         let page = CodePage::new(0x10, false);
         let rip = page.address(0x10);
         let mut context = context_at(rip, 13);

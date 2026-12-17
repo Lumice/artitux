@@ -99,9 +99,28 @@ unsafe fn defer_xcr0(argc: c_int, argv: *const *const c_char, service: bool) -> 
     // umu can put its shell shim between the runtime helper and Proton.
     // Both execs must defer. Once active, the policy survives later execs.
     let umu_proton = |i| name(i) == b"umu-shim" && name(i + 1) == b"proton";
+    let python = |exe: &[u8]| {
+        exe == b"python3"
+            || exe
+                .strip_prefix(b"python3.")
+                .is_some_and(|minor| !minor.is_empty() && minor.iter().all(u8::is_ascii_digit))
+    };
+    let proton_script = |i| {
+        let mut script = i;
+        while matches!(arg(script), b"-E" | b"-s" | b"-I" | b"-B" | b"-u") {
+            script += 1;
+        }
+        if arg(script) == b"--" {
+            script += 1;
+        }
+        name(script) == b"proton"
+    };
     match name(0) {
         b"sh" | b"dash" | b"bash" => umu_proton(1),
-        b"env" => name(1) == b"python3" && name(2) == b"proton",
+        b"env" => {
+            let i = if arg(1) == b"--" { 2 } else { 1 };
+            python(name(i)) && proton_script(i + 1)
+        }
         b"x86_64-linux-gnu-exec" => {
             arg(1) == b"--compatible-rlimit"
                 && arg(2) == b"--"
@@ -120,14 +139,7 @@ unsafe fn defer_xcr0(argc: c_int, argv: *const *const c_char, service: bool) -> 
                     })
         }
         // Without a service, keep the direct Proton -> Wine path working.
-        python => {
-            service
-                && name(1) == b"proton"
-                && (python == b"python3"
-                    || python.strip_prefix(b"python3.").is_some_and(|minor| {
-                        !minor.is_empty() && minor.iter().all(u8::is_ascii_digit)
-                    }))
-        }
+        exe => service && python(exe) && proton_script(1),
     }
 }
 
@@ -358,6 +370,13 @@ mod tests {
         assert!(!defer(&[c"env", c"python3", c"/other/proton-helper"], true));
         assert!(!defer(&[c"env", c"wine", c"proton"], true));
         assert!(!defer(&[c"env", c"python3"], true));
+        assert!(defer(&[c"env", c"python3.13", c"proton"], true));
+        assert!(defer(
+            &[c"env", c"--", c"python3.13", c"-E", c"proton"],
+            false
+        ));
+        assert!(defer(&[c"python3.13", c"-E", c"proton"], true));
+        assert!(!defer(&[c"env", c"python3.13", c"-c", c"proton"], true));
         assert!(!defer(&[c"python3.fake", c"proton"], true));
     }
 }

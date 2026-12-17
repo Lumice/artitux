@@ -85,6 +85,10 @@ const ENTRY_LOAD_COUNT: usize = 0x6c;
 // PEB_LDR_DATA list heads: load, memory and initialization order.
 const HEADS: [usize; 3] = [0x10, 0x20, 0x30];
 
+pub(crate) fn resolve_wine_qpc(ntdll: usize) -> usize {
+    crate::resolver::export(ntdll, b"ntdll.dll\0", b"NtQueryPerformanceCounter\0").unwrap_or(0)
+}
+
 pub(crate) fn wine_qpc() -> u64 {
     WINE_QPC.load(Ordering::Acquire) as u64
 }
@@ -251,7 +255,12 @@ fn early_boundary() {
         fatal(b"artitux: Artifact entry thunk unwind data is invalid\n");
     };
     crate::resolver::include_unwind_function(function);
-    if unsafe { crate::artifact_entry::artitux_artifact_prepare() } != 1 {
+    let prepared = unsafe { crate::artifact_entry::artitux_artifact_prepare() };
+    if prepared != 1 {
+        note_count(
+            c"ART preparation failed, errno=",
+            prepared.unsigned_abs() as usize,
+        );
         fatal(b"artitux: ART preparation failed at the loader boundary\n");
     }
     let ntdll = find_entry(canonical, b"ntdll.dll")
@@ -261,8 +270,11 @@ fn early_boundary() {
         .filter(|&b| b != 0)
         .unwrap_or_else(|| NTDLL_BASE.load(Ordering::Acquire));
     // Resolve once at startup. Wine's service numbers vary between builds.
-    let qpc = crate::resolver::export(ntdll, b"ntdll.dll\0", b"NtQueryPerformanceCounter\0");
-    WINE_QPC.store(qpc.unwrap_or(0), Ordering::Release);
+    let qpc = resolve_wine_qpc(ntdll);
+    if qpc == 0 {
+        note(c"Wine counter export unavailable; using normal syscall classification");
+    }
+    WINE_QPC.store(qpc, Ordering::Release);
     if !crate::resolver::unwind_registered()
         && !crate::resolver::register_unwind_function_alone(ntdll, function)
     {
@@ -815,7 +827,7 @@ pub(crate) fn fatal(message: &[u8]) -> ! {
 
 /// Gate informational loader diagnostics behind `ARTITUX_DEBUG` (keeping the
 /// syscall-dispatch selector cleared across the log write in PE context).
-fn note(message: &'static core::ffi::CStr) {
+pub(crate) fn note(message: &'static core::ffi::CStr) {
     #[cfg(feature = "debug")]
     {
         let _dispatch = unsafe { crate::artifact::wine_dispatch_guard() };
@@ -1188,11 +1200,11 @@ mod tests {
         // Image observations and the import cache live for the whole process.
         const CHILD: &str = "ARTITUX_TEST_STAGED_KERNEL32";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "artifact_loader::tests::retries_kernel32_import_after_its_page_becomes_readable"])
                 .env(CHILD, "1")
-                .status().unwrap();
-            assert!(status.success());
+                .output().unwrap();
+            crate::assert_one_test(output);
             return;
         }
 

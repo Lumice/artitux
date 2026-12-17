@@ -30,7 +30,7 @@ USAGE
 esac
 
 REPO="${ARTITUX_REPO:-Lumice/artitux}"
-VERSION="${ARTITUX_VERSION:-latest}"
+VERSION="${ARTITUX_VERSION:-v1.1.10}"
 INSTALL_GLOBAL=0
 [ "${1-}" = "--global" ] && INSTALL_GLOBAL=1
 
@@ -61,9 +61,13 @@ esac
 asset_url="https://github.com/$REPO/releases/download/$VERSION/Artitux.so"
 
 mkdir -p "$LIB_DIR" "$BIN_DIR"
+# Serialize publication, including the compatibility link for direct preloads.
+exec 8>"$LIB_DIR/.install.lock"
+flock -x 8
 tmp_lib="$(mktemp "$LIB_DIR/.Artitux.so.XXXXXX")"
 tmp_bin=
-trap 'rm -f "$tmp_lib" ${tmp_bin:+"$tmp_bin"}' EXIT
+link_dir=$(mktemp -d "$LIB_DIR/.link.XXXXXX")
+trap 'rm -rf "$link_dir"; rm -f "$tmp_lib" ${tmp_bin:+"$tmp_bin"}' EXIT
 
 echo "artitux: downloading Artitux.so ($VERSION) from $REPO"
 curl -fsSL "$asset_url" -o "$tmp_lib"
@@ -95,7 +99,8 @@ if ! (ulimit -c 0; env -i LD_PRELOAD="$tmp_lib" /bin/sh -c 'test "${Artitux-}" =
 fi
 
 tmp_bin="$(mktemp "$BIN_DIR/.artitux.XXXXXX")"
-escaped_lib="$(printf '%s' "$LIB_PATH" | sed "s/'/'\\\\''/g")"
+pinned="$LIB_DIR/releases/$digest/Artitux.so"
+escaped_lib="$(printf '%s' "$pinned" | sed "s/'/'\\\\''/g")"
 {
     cat <<'EOF'
 #!/bin/sh
@@ -115,9 +120,11 @@ EOF
 # takes its graphics stack from this sysroot instead (pressure-vessel's
 # graphics provider), and Artitux.so arms XCR0 only inside the container.
 # ARTITUX_SYSROOT=0 disables it; ARTITUX_SYSROOT=PATH selects another one.
-sysroot=${ARTITUX_SYSROOT:-${lib%/*}/sysroot}
+lib_dir=${lib%/releases/*/Artitux.so}
+sysroot=${ARTITUX_SYSROOT:-$lib_dir/sysroot}
 sysroot_ready() {
-    [ "${ARTITUX_SYSROOT-}" != 0 ] && [ -f "$sysroot/.artitux-sysroot" ]
+    [ "${ARTITUX_SYSROOT-}" != 0 ] && [ -f "$sysroot/.artitux-sysroot" ] &&
+    [ -s "$sysroot/usr/lib/libc.so.6" ] && [ -s "$sysroot/usr/lib32/libc.so.6" ]
 }
 # Prints the NVIDIA driver version the sysroot was built for when the loaded
 # kernel driver differs; the copied user-space files must match it.
@@ -150,6 +157,14 @@ cleanup_sysroot() {
         fi
     fi
     rm -rf -- "$work"
+}
+
+# Both architectures need their own layer manifest and shared library.
+mangohud_ready() {
+    [ -s "$1/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json" ] &&
+    [ -s "$1/usr/share/vulkan/implicit_layer.d/MangoHud.x86.json" ] &&
+    [ -s "$1/usr/lib/mangohud/libMangoHud.so" ] &&
+    [ -s "$1/usr/lib32/mangohud/libMangoHud.so" ]
 }
 
 build_sysroot() {
@@ -191,6 +206,29 @@ build_sysroot() {
     packages="glibc gcc-libs libglvnd mesa vulkan-icd-loader vulkan-radeon vulkan-intel vulkan-swrast"
     packages="$packages lib32-glibc lib32-gcc-libs lib32-libglvnd lib32-mesa lib32-vulkan-icd-loader"
     packages="$packages lib32-vulkan-radeon lib32-vulkan-intel lib32-vulkan-swrast"
+    extras=${ARTITUX_SYSROOT_PACKAGES-}
+    if [ -z "${ARTITUX_SYSROOT_PACKAGES+x}" ] && [ -f "$sysroot/.artitux-sysroot" ]; then
+        extras=$(sed -n 's/^extras=//p' "$sysroot/.artitux-sysroot")
+    fi
+    for item in $extras; do
+        case "$item" in
+            mangohud|lib32-mangohud) extras="$extras mangohud lib32-mangohud"; break ;;
+        esac
+    done
+    selected=
+    hud=0
+    # Accept plain Arch package names only. Globbing is off in this launcher.
+    for package in $extras; do
+        case "$package" in
+            [-.]*|*[!a-z0-9@._+-]*)
+                echo "artitux: invalid sysroot package name: $package" >&2
+                return 1 ;;
+        esac
+        case " $packages " in *" $package "*) continue ;; esac
+        if [ "$package" = mangohud ]; then hud=1; fi
+        selected="${selected:+$selected }$package"
+        packages="$packages $package"
+    done
     echo "artitux: downloading generic Arch packages into $work"
     # As root in a user namespace: pacman verifies every package signature
     # against archlinux-keyring, and bsdtar unpacks without owner changes.
@@ -223,15 +261,19 @@ build_sysroot() {
         fi
     done
 
+    if [ "$hud" = 1 ] && ! mangohud_ready "$work/root"; then
+        echo "artitux: incomplete sysroot, missing MangoHud Vulkan libraries or manifests" >&2
+        return 1
+    fi
+
     # NVIDIA's user-space driver must match the loaded kernel module, so copy
     # the host's files (NVIDIA's own binaries, not built for x86-64-v4).
     nvidia=
     if [ -r /sys/module/nvidia/version ]; then
         nvidia=$(cat /sys/module/nvidia/version)
-        files=$(pacman -Qlq nvidia-utils lib32-nvidia-utils 2>/dev/null) || :
-        if [ -z "$files" ]; then
-            echo "artitux: NVIDIA driver loaded but nvidia-utils is not installed; skipping its files" >&2
-            nvidia=
+        if ! files=$(pacman -Qlq nvidia-utils lib32-nvidia-utils) || [ -z "$files" ]; then
+            echo "artitux: need both nvidia-utils and lib32-nvidia-utils for this sysroot" >&2
+            return 1
         fi
         old_ifs=$IFS
         IFS='
@@ -247,11 +289,19 @@ build_sysroot() {
             esac
         done
         IFS=$old_ifs
+        for arch in lib lib32; do
+            if [ ! -s "$work/root/usr/$arch/libGLX_nvidia.so.$nvidia" ]; then
+                echo "artitux: $arch NVIDIA libraries do not match loaded driver $nvidia. Check packages and reboot after a driver update." >&2
+                return 1
+            fi
+        done
     fi
     built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     {
         echo "built=$built"
         echo "mirror=$mirror"
+        echo "packages=$packages"
+        echo "extras=$selected"
         echo "nvidia=$nvidia"
     } >"$work/root/.artitux-sysroot"
     check_sysroot_target
@@ -383,13 +433,41 @@ check() {
             elif [ "${ARTITUX_XCR0:-${ARTITUX_VBS20:-1}}" = 0 ]; then
                 report XCR0 info "host XCR0 differs from 0x7; per-process arming is disabled"
             elif kmod_has xcr0_hook=1 && [ -w /dev/artitux ]; then
+                params=/sys/module/artitux_kmod/parameters
+                read_counter() {
+                    if [ -r "$params/$1" ]; then cat "$params/$1" 2>/dev/null || echo unreadable
+                    else echo absent; fi
+                }
+                returns_before=$(read_counter unhandled_returns)
+                missed_before=$(read_counter switch_fpu_missed)
                 crashed=$(xcr0_probe)
+                for counter in unhandled_returns switch_fpu_missed; do
+                    before=$returns_before
+                    if [ "$counter" = switch_fpu_missed ]; then before=$missed_before; fi
+                    count=$(read_counter "$counter")
+                    case "$count" in
+                        absent) [ "$before" != absent ] || continue ;;
+                        0) [ "$before" != 0 ] || continue ;;
+                        ''|*[!0-9]*) ;;
+                        *) if [ "$before" = "$count" ]; then
+                               report history info "$counter=$count before probe, unchanged"
+                               continue
+                           fi ;;
+                    esac
+                    report kernel unknown "$counter changed or unreadable ($before to $count)"
+                    if [ -z "$crashed" ]; then crashed="unknown:cannot confirm XCR0 ($counter)"; fi
+                done
+                stale=
+                if sysroot_ready; then stale=$(sysroot_stale_nvidia); fi
+                if [ -n "$stale" ]; then
+                    report sysroot FAIL "built for NVIDIA $stale; run 'artitux --sysroot' again"
+                elif [ "$sysroot" != 0 ] && [ -f "$sysroot/.artitux-sysroot" ] && ! sysroot_ready; then
+                    report sysroot FAIL "missing libc files; run 'artitux --sysroot' again"
+                fi
                 case "$crashed" in
                     "") report XCR0 ok "0x7 available per-process for VBS 2.0 via artitux_kmod" ;;
                     unknown:*) report XCR0 unknown "${crashed#unknown:}" ;;
                     *)
-                        stale=
-                        if sysroot_ready; then stale=$(sysroot_stale_nvidia); fi
                         if ! sysroot_ready; then
                             report XCR0 info "$crashed crashes (SIGILL) with XCR0 = 0x7; system packages need AVX-512 (x86-64-v4 or znver4). Run 'artitux --sysroot' for VBS 2.0 (see docs/vbs-2.0.md)"
                         elif [ -n "$stale" ]; then
@@ -508,7 +586,7 @@ IFS=":$old_ifs"
 for entry in $preload; do
     [ -n "$entry" ] || continue
     case "$entry" in
-        "$lib") continue ;;
+        "$lib"|"$lib_dir/Artitux.so"|"$lib_dir"/releases/*/Artitux.so) continue ;;
     esac
     if [ "$command_name" = gamescope ]; then
         case "${entry##*/}" in
@@ -541,7 +619,7 @@ steam_ids() {
         esac
         file="$dir/steam_settings/steam_appid.txt"
         if [ ! -r "$file" ]; then
-            return 0
+            continue
         fi
         appid=$(tr -d '[:space:]' <"$file" 2>/dev/null || true)
         case "$appid" in
@@ -580,6 +658,7 @@ arm_kmod() {
                 1) want_xcr0=1 ;;
                 0) want_xcr0=0 ;;
                 "")
+                    detected_mode=
                     for arg in "$@"; do
                         case "$arg" in
                             *.[eE][xX][eE]) ;;
@@ -590,32 +669,32 @@ arm_kmod() {
                             */*) dir=${arg%/*} ;;
                             *) dir=. ;;
                         esac
-                        found_dll=""
-                        if [ -r "$dir/artifact.dll" ]; then
-                            found_dll="$dir/artifact.dll"
-                        else
-                            # Launcher stub may sit in a subdir (e.g. steam/PBZ.exe -> ../platform/steam/artifact.dll)
-                            # or root above Binaries/Win64/artifact.dll. Check bounded game-local paths only.
-                            set +f
-                            for cand in \
-                                "$dir"/../artifact.dll \
-                                "$dir"/../../artifact.dll \
-                                "$dir"/../platform/*/artifact.dll \
-                                "$dir"/*/artifact.dll \
-                                "$dir"/*/*/artifact.dll \
-                                "$dir"/*/*/*/artifact.dll; do
-                                if [ -r "$cand" ]; then
-                                    found_dll="$cand"
-                                    break
-                                fi
+                        # Look beside the executable first. Expand deeper
+                        # layouts only when the sibling lookup failed.
+                        found_dll=
+                        dll='[aA][rR][tT][iI][fF][aA][cC][tT].[dD][lL][lL]'
+                        set +f
+                        for cand in "$dir"/$dll; do
+                            if [ -f "$cand" ] && [ -r "$cand" ]; then found_dll=$cand; break; fi
+                        done
+                        if [ -z "$found_dll" ]; then
+                            for cand in "$dir"/../$dll "$dir"/../../$dll \
+                                "$dir"/../platform/*/$dll "$dir"/*/$dll \
+                                "$dir"/*/*/$dll "$dir"/*/*/*/$dll; do
+                                if [ -f "$cand" ] && [ -r "$cand" ]; then found_dll=$cand; break; fi
                             done
-                            set -f
                         fi
-                        if [ -n "$found_dll" ] &&
-                           LC_ALL=C grep -Fqa "Run specifically the included VBS.cmd" "$found_dll" 2>/dev/null; then
-                            want_xcr0=1
+                        set -f
+                        if [ -n "$found_dll" ]; then
+                            mode=0
+                            if LC_ALL=C grep -Fqa "Run specifically the included VBS.cmd" "$found_dll" 2>/dev/null; then mode=1; fi
+                            if [ -n "${detected_mode-}" ] && [ "$detected_mode" != "$mode" ]; then
+                                echo "artitux: conflicting game profiles; set ARTITUX_XCR0=0 or 1 explicitly" >&2
+                                exit 1
+                            fi
+                            detected_mode=$mode
+                            want_xcr0=$mode
                         fi
-                        break
                     done
                     ;;
             esac
@@ -625,12 +704,18 @@ arm_kmod() {
     # With a sysroot, leave XCR0 alone here: host programs (Steam's scripts,
     # umu, pressure-vessel) may be built for AVX-512. The container takes
     # its libraries from the sysroot and Artitux.so arms XCR0 there.
+    if [ "$want_xcr0" = 1 ] && [ "$sysroot" != 0 ] && [ -f "$sysroot/.artitux-sysroot" ] && ! sysroot_ready; then
+        echo "artitux: incomplete sysroot; run artitux --sysroot again" >&2
+        exit 1
+    fi
     if [ "$want_xcr0" = 1 ] && sysroot_ready; then
         want_xcr0=0
+        using_sysroot=1
         export PRESSURE_VESSEL_GRAPHICS_PROVIDER="$sysroot" ARTITUX_XCR0_LATE=1
         stale=$(sysroot_stale_nvidia)
         if [ -n "$stale" ]; then
             echo "artitux: sysroot was built for NVIDIA $stale; run 'artitux --sysroot' again" >&2
+            exit 1
         fi
         # Host libraries preloaded by path (gamemode, MangoHud) would run
         # under XCR0 = 0x7 in the container.
@@ -639,7 +724,7 @@ arm_kmod() {
         IFS=:
         for entry in $filtered; do
             case "$entry" in
-                /usr/*|/lib/*|/lib32/*|/lib64/*)
+                /usr/*|/lib/*|/lib32/*|/lib64/*|libMangoHud_shim.so|libMangoHud_opengl.so|libMangoHud_dlsym.so|libMangoHud.so|libgamemodeauto.so|libgamemodeauto.so.0)
                     if [ "${ARTITUX_DEBUG-}" = 1 ]; then
                         echo "artitux: dropping host preload $entry for the sysroot" >&2
                     fi
@@ -668,9 +753,38 @@ arm_kmod() {
         fi
     fi
 }
+using_sysroot=0
 arm_kmod "$@"
 
+# Faugus puts [gamemoderun] mangohud after Artitux. Running the host
+# MangoHud wrapper here would add its OpenGL shim after preload filtering.
+# Use the provider's Vulkan layer and keep the original argument boundaries.
+if [ "$using_sysroot" = 1 ]; then
+    gamemode_command=
+    if [ "${1##*/}" = gamemoderun ] && [ "$#" -gt 1 ] && [ "${2##*/}" = mangohud ]; then
+        gamemode_command=$1
+        shift
+    fi
+    if [ "${1##*/}" = mangohud ] && [ "$#" -gt 1 ] && [ "$2" != --version ] && [ "$2" != --help ]; then
+        shift
+        if [ "$1" = --dlsym ] && [ "$#" -gt 1 ]; then shift; fi
+        if [ "$1" = -- ] && [ "$#" -gt 1 ]; then shift; fi
+        export MANGOHUD=1
+    fi
+    if [ -n "$gamemode_command" ]; then set -- "$gamemode_command" "$@"; fi
+    if [ "${MANGOHUD-}" = 1 ] && ! mangohud_ready "$sysroot"; then
+        echo "artitux: run ARTITUX_SYSROOT_PACKAGES=mangohud artitux --sysroot to add the MangoHud Vulkan layer" >&2
+    fi
+fi
+
 export LD_PRELOAD="$lib${filtered:+:$filtered}"
+if [ "$using_sysroot" = 1 ] && [ "${1##*/}" = gamemoderun ] && [ "$#" -gt 1 ]; then
+    # Register this PID on the host. env then execs the actual command
+    # with the filtered list, keeping the host GameMode client out of Wine.
+    wrapper=$1
+    shift
+    exec "$wrapper" /usr/bin/env "LD_PRELOAD=$LD_PRELOAD" "$@"
+fi
 exec "$@"
 EOF
 } >"$tmp_bin"
@@ -678,9 +792,14 @@ chmod 0755 "$tmp_bin"
 
 # Each temporary file is on the destination filesystem.
 chmod 0644 "$tmp_lib"
-mv -fT "$tmp_lib" "$LIB_PATH"
+# The launcher points to one complete generation for its entire lifetime.
+# Publish it before changing the old path used by pre-1.1.10 launchers.
+mkdir -p "${pinned%/*}"
+mv -fT "$tmp_lib" "$pinned"
+ln -s "releases/$digest/Artitux.so" "$link_dir/Artitux.so"
 mv -fT "$tmp_bin" "$BIN_PATH"
 tmp_bin=
+mv -fT "$link_dir/Artitux.so" "$LIB_PATH"
 
 if [ "$INSTALL_GLOBAL" -eq 1 ]; then
     if ! command -v sudo >/dev/null 2>&1; then

@@ -354,7 +354,7 @@ unsafe fn refresh_clock(source: *const u8, destination: *mut u8) -> bool {
     let Some(tick) = (unsafe { read_time(source, 0x320) }) else {
         return false;
     };
-    let multiplier = source_u32(0x2e4).load(Ordering::Relaxed);
+    let last_input_tick = source_u32(0x2e4).load(Ordering::Relaxed);
     let baseline_system = source_u64(0x348).load(Ordering::Relaxed);
     let baseline_interrupt = source_u64(0x350).load(Ordering::Relaxed);
     fence(Ordering::Acquire);
@@ -370,7 +370,7 @@ unsafe fn refresh_clock(source: *const u8, destination: *mut u8) -> bool {
         write_time(destination, 0x14, system);
         write_time(destination, 0x320, tick);
     }
-    destination_u32(0x2e4).store(multiplier, Ordering::Relaxed);
+    destination_u32(0x2e4).store(last_input_tick, Ordering::Relaxed);
     destination_u64(0x348).store(baseline_system, Ordering::Relaxed);
     destination_u64(0x350).store(baseline_interrupt, Ordering::Relaxed);
     destination_u64(0x340).store(sequence, Ordering::Release);
@@ -383,6 +383,30 @@ fn pause_worker() {
         tv_nsec: 1_000_000,
     };
     unsafe { libc::nanosleep(&pause, ptr::null_mut()) };
+}
+
+// Readiness is an ownership contract. Preserve it and the last coherent
+// snapshot when Wine pauses. Report only changes in refresh health.
+#[cfg(any(feature = "debug", test))]
+#[derive(Default)]
+struct ClockHealth {
+    interrupt: Option<u32>,
+    unchanged: u32,
+}
+
+#[cfg(any(feature = "debug", test))]
+impl ClockHealth {
+    fn observe(&mut self, sample: Option<u32>) -> Option<bool> {
+        const LIMIT: u32 = 1000; // At least one second of 1 ms sleeps.
+        if sample.is_some() && self.interrupt != sample {
+            let recovered = self.unchanged >= LIMIT;
+            self.interrupt = sample;
+            self.unchanged = 0;
+            return recovered.then_some(true);
+        }
+        self.unchanged = self.unchanged.saturating_add(1);
+        (self.unchanged == LIMIT).then_some(false)
+    }
 }
 
 extern "C" fn clock_worker(_: *mut c_void) -> *mut c_void {
@@ -409,10 +433,25 @@ extern "C" fn clock_worker(_: *mut c_void) -> *mut c_void {
         WORKER_STATUS.store(-libc::EINVAL, Ordering::Release);
         return ptr::null_mut();
     }
+    #[cfg(feature = "debug")]
+    let mut health = ClockHealth::default();
     while !STOP_WORKER.load(Ordering::Acquire) {
-        if unsafe { refresh_clock(source, destination) }
-            && WORKER_STATUS.load(Ordering::Relaxed) == 0
+        let refreshed = unsafe { refresh_clock(source, destination) };
+        #[cfg(feature = "debug")]
         {
+            let tick = refreshed.then(|| {
+                unsafe { &*destination.add(8).cast::<AtomicU32>() }.load(Ordering::Relaxed)
+            });
+            if let Some(ok) = health.observe(tick) {
+                let message = if ok {
+                    c"Wine shared clock resumed"
+                } else {
+                    c"Wine shared clock stalled for at least one second"
+                };
+                unsafe { crate::debug::debug_log(message.as_ptr()) };
+            }
+        }
+        if refreshed && WORKER_STATUS.load(Ordering::Relaxed) == 0 {
             WORKER_STATUS.store(1, Ordering::Release);
         }
         pause_worker();
@@ -1019,6 +1058,19 @@ mod tests {
     }
 
     #[test]
+    fn clock_health_reports_one_stall_and_one_recovery() {
+        let mut health = super::ClockHealth::default();
+        assert_eq!(health.observe(Some(1)), None);
+        for _ in 0..999 {
+            assert_eq!(health.observe(None), None);
+        }
+        assert_eq!(health.observe(None), Some(false));
+        assert_eq!(health.observe(Some(1)), None);
+        assert_eq!(health.observe(Some(2)), Some(true));
+        assert_eq!(health.observe(Some(3)), None);
+    }
+
+    #[test]
     fn updating_qpc_block_does_not_publish_an_incoherent_refresh() {
         let mut source = Box::new([0u64; PAGE / 8]);
         let mut destination = Box::new([0xa5a5_a5a5_a5a5_a5a5u64; PAGE / 8]);
@@ -1099,7 +1151,7 @@ mod tests {
                 let interrupt = load_u32(page, 0x8);
                 let system = load_u32(page, 0x14);
                 let tick = load_u32(page, 0x320);
-                let multiplier = load_u32(page, 0x2e4);
+                let last_input_tick = load_u32(page, 0x2e4);
                 let baseline_system = load_u64(page, 0x348);
                 let baseline_interrupt = load_u64(page, 0x350);
                 let last = load_u64(page, 0x340);
@@ -1108,7 +1160,7 @@ mod tests {
                     if u64::from(interrupt) * 2 != last
                         || system != interrupt
                         || tick != interrupt
-                        || multiplier != interrupt
+                        || last_input_tick != interrupt
                         || baseline_system != u64::from(interrupt)
                         || baseline_interrupt != u64::from(interrupt)
                     {

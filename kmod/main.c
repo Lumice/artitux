@@ -40,7 +40,6 @@
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <linux/user-return-notifier.h>
-#include <linux/version.h>
 
 #include <asm/cpufeature.h>
 #include <asm/fpu/types.h>
@@ -82,6 +81,7 @@ static u64 host_xcr0;
 static bool xcr0_hook_active;
 static u32 host_capabilities;
 
+static atomic_long_t unhandled_returns = ATOMIC_LONG_INIT(0);
 static atomic_long_t policy_failures = ATOMIC_LONG_INIT(0);
 static atomic_t tracked_count = ATOMIC_INIT(0);
 static atomic_t active_xcr0_count = ATOMIC_INIT(0);
@@ -104,6 +104,7 @@ static struct kmem_cache *policy_cache;
 
 /* Per-CPU lazy XCR0 state */
 struct cpu_xcr0_state {
+	bool awaiting_restore; /* user-return notifier observed TIF_NEED_FPU_LOAD */
 	bool task_active;    /* current task on this CPU has ARTITUX_FLAG_XCR0_7 active */
 	bool hw_lowered;     /* hardware XCR0 on this CPU is currently ARTITUX_XCR0_TARGET */
 	bool urn_registered; /* user_return_notifier is currently registered on this CPU */
@@ -127,23 +128,24 @@ static struct ftrace_ops fpu_restore_ops;
 static bool fpu_restore_reg;
 
 /*
- * On CachyOS 7.4-rc5 with Clang LTO, arch_exit_work calls
- * fpregs_restore_userregs directly. The exported switch_fpu_return
- * wrapper is still traceable but misses these returns. The implementation
- * has no ftrace site there, so use a kretprobe and fail registration if
- * the implementation is unavailable. Leave the other probes unchanged.
+ * Compilers can inline the wrapper or its implementation independently.
+ * Watch both when available. Registration alone cannot tell us which one
+ * actually runs on return to userspace.
  */
-#if defined(CONFIG_LTO_CLANG) && LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-#define ARTITUX_DIRECT_FPU_RETURN
-#elif defined(CONFIG_FPROBE)
-#define ARTITUX_FPU_FPROBE
+struct return_probe {
+	const char *symbol;
+#ifdef CONFIG_FPROBE
+	struct fprobe fp;
 #endif
+	struct kretprobe krp;
+	enum { PROBE_NONE, PROBE_FTRACE, PROBE_KRET } backend;
+};
 
-#ifdef ARTITUX_FPU_FPROBE
-static struct fprobe fp_switch_fpu;
-#else
-static struct kretprobe krp_switch_fpu;
-#endif
+static struct return_probe return_probes[] = {
+	{ .symbol = "switch_fpu_return" },
+	{ .symbol = "fpregs_restore_userregs" },
+};
+
 #ifdef CONFIG_FPROBE
 static struct fprobe fp_xstate_prctl;
 static struct fprobe fp_umip;
@@ -151,7 +153,6 @@ static struct fprobe fp_umip;
 static struct kretprobe krp_xstate_prctl;
 static struct kretprobe krp_umip;
 #endif
-static bool probe_switch_fpu_reg;
 static bool probe_xstate_prctl_reg;
 static bool probe_umip_reg;
 
@@ -216,15 +217,29 @@ module_param_cb(umip_fixups, &umip_fixups_ops, NULL, 0444);
 static int param_get_switch_fpu_missed(char *buf, const struct kernel_param *kp)
 {
 	unsigned long missed = 0;
-#ifdef ARTITUX_FPU_FPROBE
-	missed = fp_switch_fpu.nmissed;
-#else
-	missed = krp_switch_fpu.nmissed;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(return_probes); i++) {
+		struct return_probe *p = &return_probes[i];
+
+#ifdef CONFIG_FPROBE
+		if (p->backend == PROBE_FTRACE)
+			missed += READ_ONCE(p->fp.nmissed);
 #endif
+		if (p->backend == PROBE_KRET)
+			missed += READ_ONCE(p->krp.nmissed);
+	}
 	return scnprintf(buf, PAGE_SIZE, "%lu\n", missed);
 }
 static const struct kernel_param_ops switch_fpu_missed_ops = { .get = param_get_switch_fpu_missed };
 module_param_cb(switch_fpu_missed, &switch_fpu_missed_ops, NULL, 0444);
+
+static int param_get_unhandled_returns(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%ld\n", atomic_long_read(&unhandled_returns));
+}
+static const struct kernel_param_ops unhandled_ops = { .get = param_get_unhandled_returns };
+module_param_cb(unhandled_returns, &unhandled_ops, NULL, 0444);
 
 /* ---- Helpers ---- */
 
@@ -398,20 +413,36 @@ static int set_task_policy(struct task_struct *task, u32 active_flags, u32 pendi
 
 /* ---- Lazy XCR0 Engine ---- */
 
+/* The notifier and restore should be paired within one IRQ-off return.
+ * Count an unmatched notification before it can leak into a later return.
+ */
+static __always_inline void check_pending_restore(struct cpu_xcr0_state *st)
+{
+	if (unlikely(st->awaiting_restore)) {
+		st->awaiting_restore = false;
+		atomic_long_inc(&unhandled_returns);
+	}
+}
+
 static void xcr0_on_user_return(struct user_return_notifier *urn)
 {
 	struct cpu_xcr0_state *st = container_of(urn, struct cpu_xcr0_state, urn);
 
+	check_pending_restore(st);
 	/* Always unregister ourselves on this CPU. */
 	user_return_notifier_unregister(urn);
 	st->urn_registered = false;
 
-	/*
-	 * If TIF_NEED_FPU_LOAD is set, switch_fpu_return() runs right after us
-	 * in arch_exit_work() and needs host_xcr0 for XRSTORS; its exit probe
-	 * will lower XCR0 to 7 immediately afterward.
+	/* The notifier and following restore run on the same CPU with IRQs
+	 * off. Leave host XCR0 in place until the outer restore completes.
 	 */
-	if (st->task_active && !test_thread_flag(TIF_NEED_FPU_LOAD) && !st->hw_lowered) {
+	if (!st->task_active)
+		return;
+	if (test_thread_flag(TIF_NEED_FPU_LOAD)) {
+		st->awaiting_restore = true;
+		return;
+	}
+	if (!st->hw_lowered) {
 		xsetbv(XCR_XFEATURE_ENABLED_MASK, ARTITUX_XCR0_TARGET);
 		st->hw_lowered = true;
 		this_cpu_inc(stat_xcr0_switches);
@@ -433,6 +464,11 @@ static __always_inline void ensure_kernel_xcr0(bool arm_reapply)
 	if (st->hw_lowered) {
 		xsetbv(XCR_XFEATURE_ENABLED_MASK, host_xcr0);
 		st->hw_lowered = false;
+		/* An interrupt can borrow the FPU without a context switch.
+		 * Pair the actual transition back to host XCR0 with a return
+		 * notification too. Do not claim an arbitrary nested restore.
+		 */
+		arm_reapply = true;
 	}
 	/*
 	 * Arm user_return_notifier even if hw_lowered was already false:
@@ -460,12 +496,18 @@ static int switch_fpu_on_entry(void)
 {
 	struct cpu_xcr0_state *st = this_cpu_ptr(&cpu_xcr0);
 
+	/* Only the first call after the notifier owns this return. The
+	 * wrapper can call the helper, and fork and signal handling can
+	 * call that same helper independently.
+	 */
+	if (!st->task_active || !st->awaiting_restore)
+		return 1;
+	st->awaiting_restore = false;
 	if (unlikely(st->hw_lowered)) {
 		xsetbv(XCR_XFEATURE_ENABLED_MASK, host_xcr0);
 		st->hw_lowered = false;
 	}
-	/* Return 0 to run exit handler only when current task needs XCR0=7. */
-	return st->task_active ? 0 : 1;
+	return 0;
 }
 
 static void switch_fpu_on_exit(void)
@@ -734,9 +776,6 @@ static void umip_on_exit(unsigned long retval, const struct umip_probe_data *dat
 #define FP_SET_ARG1(r, v) do { (r)->si = (v); } while (0)
 #endif
 
-#endif
-
-#ifdef ARTITUX_FPU_FPROBE
 static int fp_switch_fpu_entry(struct fprobe *fp, unsigned long entry_ip,
 			       unsigned long ret_ip, FP_REGS_TYPE *regs,
 			       void *entry_data)
@@ -750,7 +789,8 @@ static void fp_switch_fpu_exit(struct fprobe *fp, unsigned long entry_ip,
 {
 	switch_fpu_on_exit();
 }
-#else
+#endif
+
 static int krp_switch_fpu_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	return switch_fpu_on_entry();
@@ -761,7 +801,6 @@ static int krp_switch_fpu_exit(struct kretprobe_instance *ri, struct pt_regs *re
 	switch_fpu_on_exit();
 	return 0;
 }
-#endif
 
 #ifdef CONFIG_FPROBE
 static int fp_xstate_prctl_entry(struct fprobe *fp, unsigned long entry_ip,
@@ -848,6 +887,8 @@ static void tp_on_sched_switch(void *data, bool preempt,
 	struct cpu_xcr0_state *st = this_cpu_ptr(&cpu_xcr0);
 	bool next_active;
 
+	check_pending_restore(st);
+
 	/* Always restore host XCR0 before switch_fpu(prev) runs XSAVES. */
 	if (unlikely(st->hw_lowered)) {
 		xsetbv(XCR_XFEATURE_ENABLED_MASK, host_xcr0);
@@ -867,7 +908,7 @@ static void tp_on_sched_switch(void *data, bool preempt,
 	 * when TIF_NEED_FPU_LOAD is clear): if @next was preempted mid-way
 	 * through fpu__restore_sig() or similar on another CPU and migrated
 	 * here, TIF_NEED_FPU_LOAD is set now but will be cleared inline before
-	 * arch_exit_work(), bypassing switch_fpu_return().
+	 * arch_exit_work(), bypassing the normal FPU return path.
 	 * propagate_user_return_notify() in __switch_to() transfers the flag
 	 * from @prev to @next.
 	 */
@@ -1093,6 +1134,7 @@ static void cpu_cleanup_xcr0(void *unused)
 	unsigned long flags;
 
 	local_irq_save(flags);
+	st->awaiting_restore = false;
 	st->task_active = false;
 	if (st->urn_registered) {
 		user_return_notifier_unregister(&st->urn);
@@ -1111,6 +1153,7 @@ static int xcr0_cpu_online(unsigned int cpu)
 	unsigned long flags;
 
 	local_irq_save(flags);
+	st->awaiting_restore = false;
 	st->task_active = false;
 	st->hw_lowered = false;
 	st->urn_registered = false;
@@ -1197,9 +1240,44 @@ static const struct fpu_restore_sym fpu_restore_syms[] = {
 	{ "fpu_swap_kvm_fpstate",        false },
 };
 
+static int register_return_probe(struct return_probe *p)
+{
+	int ret;
+
+#ifdef CONFIG_FPROBE
+	p->fp.entry_handler = fp_switch_fpu_entry;
+	p->fp.exit_handler = fp_switch_fpu_exit;
+	ret = register_fprobe(&p->fp, p->symbol, NULL);
+	if (!ret) {
+		p->backend = PROBE_FTRACE;
+		return 0;
+	}
+#endif
+	/* The direct restore helper may lack an ftrace site. */
+	p->krp.kp.symbol_name = p->symbol;
+	p->krp.entry_handler = krp_switch_fpu_entry;
+	p->krp.handler = krp_switch_fpu_exit;
+	p->krp.maxactive = 256;
+	ret = register_kretprobe(&p->krp);
+	if (!ret)
+		p->backend = PROBE_KRET;
+	return ret;
+}
+
+static void unregister_return_probe(struct return_probe *p)
+{
+#ifdef CONFIG_FPROBE
+	if (p->backend == PROBE_FTRACE)
+		unregister_fprobe(&p->fp);
+#endif
+	if (p->backend == PROBE_KRET)
+		unregister_kretprobe(&p->krp);
+	p->backend = PROBE_NONE;
+}
+
 static int register_xcr0_hooks(void)
 {
-	const char *switch_fpu_sym = NULL;
+	unsigned int exits = 0;
 	unsigned int added = 0;
 	unsigned int i;
 	int ret;
@@ -1235,53 +1313,20 @@ static int register_xcr0_hooks(void)
 	}
 	fpu_restore_reg = true;
 
-#ifdef ARTITUX_FPU_FPROBE
-	fp_switch_fpu.entry_handler = fp_switch_fpu_entry;
-	fp_switch_fpu.exit_handler = fp_switch_fpu_exit;
-	switch_fpu_sym = "switch_fpu_return";
-	ret = register_fprobe(&fp_switch_fpu, switch_fpu_sym, NULL);
-	if (ret) {
-		memset(&fp_switch_fpu, 0, sizeof(fp_switch_fpu));
-		fp_switch_fpu.entry_handler = fp_switch_fpu_entry;
-		fp_switch_fpu.exit_handler = fp_switch_fpu_exit;
-		switch_fpu_sym = "fpregs_restore_userregs";
-		ret = register_fprobe(&fp_switch_fpu, switch_fpu_sym, NULL);
+	for (i = 0; i < ARRAY_SIZE(return_probes); i++) {
+		struct return_probe *p = &return_probes[i];
+
+		ret = register_return_probe(p);
+		if (!ret)
+			exits++;
+		else
+			pr_debug("artitux_kmod: %s return probe unavailable (%d)\n",
+				 p->symbol, ret);
 	}
-	if (ret) {
-		pr_err("artitux_kmod: register_fprobe(switch_fpu_return/fpregs_restore_userregs) failed: %d\n",
-		       ret);
+	if (!exits) {
+		pr_err("artitux_kmod: no usable FPU return probe\n");
 		return ret;
 	}
-	probe_switch_fpu_reg = true;
-#else
-#ifdef ARTITUX_DIRECT_FPU_RETURN
-	switch_fpu_sym = "fpregs_restore_userregs";
-#else
-	switch_fpu_sym = "switch_fpu_return";
-#endif
-	krp_switch_fpu.kp.symbol_name = switch_fpu_sym;
-	krp_switch_fpu.entry_handler = krp_switch_fpu_entry;
-	krp_switch_fpu.handler = krp_switch_fpu_exit;
-	krp_switch_fpu.maxactive = 256;
-	ret = register_kretprobe(&krp_switch_fpu);
-#ifndef ARTITUX_DIRECT_FPU_RETURN
-	if (ret) {
-		memset(&krp_switch_fpu, 0, sizeof(krp_switch_fpu));
-		switch_fpu_sym = "fpregs_restore_userregs";
-		krp_switch_fpu.kp.symbol_name = switch_fpu_sym;
-		krp_switch_fpu.entry_handler = krp_switch_fpu_entry;
-		krp_switch_fpu.handler = krp_switch_fpu_exit;
-		krp_switch_fpu.maxactive = 256;
-		ret = register_kretprobe(&krp_switch_fpu);
-	}
-#endif
-	if (ret) {
-		pr_err("artitux_kmod: register_kretprobe(%s) failed: %d\n",
-		       switch_fpu_sym, ret);
-		return ret;
-	}
-	probe_switch_fpu_reg = true;
-#endif
 
 #ifdef CONFIG_FPROBE
 	fp_xstate_prctl.entry_handler = fp_xstate_prctl_entry;
@@ -1324,8 +1369,8 @@ static int register_xcr0_hooks(void)
 #endif
 	syscore_reg = true;
 
-	pr_info("artitux_kmod: lazy XCR0=7 active (host_xcr0=0x%llx, exit=%s, restore_sites=%u)\n",
-		host_xcr0, switch_fpu_sym, added);
+	pr_info("artitux_kmod: lazy XCR0=7 active (host_xcr0=0x%llx, return_probes=%u, restore_sites=%u)\n",
+		host_xcr0, exits, added);
 	return 0;
 }
 
@@ -1401,14 +1446,8 @@ static void cleanup_all(void)
 		probe_xstate_prctl_reg = false;
 	}
 #endif
-	if (probe_switch_fpu_reg) {
-#ifdef ARTITUX_FPU_FPROBE
-		unregister_fprobe(&fp_switch_fpu);
-#else
-		unregister_kretprobe(&krp_switch_fpu);
-#endif
-		probe_switch_fpu_reg = false;
-	}
+	for (i = 0; i < ARRAY_SIZE(return_probes); i++)
+		unregister_return_probe(&return_probes[i]);
 
 	if (fpu_restore_reg) {
 		unregister_ftrace_function(&fpu_restore_ops);
@@ -1538,5 +1577,5 @@ module_exit(artitux_kmod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Lumice <89531268+Lumice@users.noreply.github.com>");
-MODULE_VERSION("0.1.5");
+MODULE_VERSION("0.1.6");
 MODULE_DESCRIPTION("Per-process lazy XCR0=7 and UMIP SGDT/SIDT fixup for Artitux");

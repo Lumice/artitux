@@ -17,10 +17,29 @@ set -eu
 mkdir -p "$6/root/usr/lib" "$6/root/usr/lib32"
 echo libc > "$6/root/usr/lib/libc.so.6"
 echo libc > "$6/root/usr/lib32/libc.so.6"
+root=$6/root
+shift 6
+for required in ${EXPECT_EXTRA-}; do
+    case " $* " in *" $required "*) ;; *) exit 1 ;; esac
+done
+case " $* " in
+    *" mangohud "*) case " $* " in *" lib32-mangohud "*) ;; *) exit 1 ;; esac ;;
+    *) exit 0 ;;
+esac
+mkdir -p "$root/usr/share/vulkan/implicit_layer.d"
+for arch in x86_64 x86; do
+    echo layer > "$root/usr/share/vulkan/implicit_layer.d/MangoHud.$arch.json"
+done
+for lib in lib lib32; do
+    mkdir -p "$root/usr/$lib/mangohud"
+    echo so > "$root/usr/$lib/mangohud/libMangoHud.so"
+done
+if [ -n "${INCOMPLETE-}" ]; then rm "$root/usr/lib32/mangohud/libMangoHud.so"; fi
 STUB
 cat > "$work/bin/pacman" <<'STUB'
 #!/bin/sh
-echo /usr/lib/artitux-test-missing-driver.so
+echo /usr/lib/
+exit 1
 STUB
 cat > "$work/bin/mv" <<'STUB'
 #!/bin/sh
@@ -44,7 +63,16 @@ reject ARTITUX_SYSROOT="$work/unrelated/"
 test -f "$work/unrelated/keep"
 sh "$work/run" --sysroot >/dev/null
 test -s "$ARTITUX_SYSROOT/.artitux-sysroot"
+test ! -e "$ARTITUX_SYSROOT/usr/lib/mangohud"
+ARTITUX_SYSROOT_PACKAGES="mangohud lib32-mangohud libfoo lib32-libfoo" EXPECT_EXTRA="libfoo lib32-libfoo" sh "$work/run" --sysroot >/dev/null
+grep -q ' mangohud lib32-mangohud libfoo lib32-libfoo$' "$ARTITUX_SYSROOT/.artitux-sysroot"
+EXPECT_EXTRA="mangohud lib32-mangohud libfoo lib32-libfoo" sh "$work/run" --sysroot >/dev/null
 touch "$ARTITUX_SYSROOT/keep"
+reject ARTITUX_SYSROOT_PACKAGES="--config"
+reject ARTITUX_SYSROOT_PACKAGES="../unsafe"
+reject INCOMPLETE=1
+grep -q 'missing MangoHud' "$work/log"
+test -f "$ARTITUX_SYSROOT/keep"
 ln -s "$ARTITUX_SYSROOT" "$work/link"
 reject ARTITUX_SYSROOT="$work/link/"
 (

@@ -22,7 +22,7 @@ sudo make install-dkms
 
 An upgrade builds in a private DKMS tree before switching the target kernel. If the build fails, the installer prints the compiler log. If installation or loading fails, it attempts to restore the previous build. A running game can hold the old module open. In that case, reload the module after closing the game or reboot.
 
-Reinstalling identical sources on a kernel with a working installation reuses its build. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.4.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
+Reinstalling identical sources on a kernel with a working installation reuses its build. If the running module still differs from the installed build, the installer repeats the reload warning. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.4.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
 
 Verify that it is active:
 
@@ -56,22 +56,33 @@ You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C
   make vm-test
   ```
 
+  The VM also checks that interrupt-context FPU use preserves the restricted and unrestricted CPU states. Run `ARTITUX_VM_MODE=umip make vm-test` for a separate UMIP test with QEMU software emulation, including on hosts without UMIP.
+
   The full suite requires a host that exposes UMIP and AVX-512 to the guest. If the guest CPU lacks UMIP, the test reports `XCR0 PASSED, UMIP SKIPPED` when the remaining checks pass. A missing hook on a guest with UMIP still fails the test. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
 
-### Linux 7.4 and Clang LTO
+### Checking a new kernel
 
-On CachyOS 7.4.0-rc5-2, the kernel can restore user FPU state without
-calling `switch_fpu_return`. On Linux 7.4 and newer with Clang LTO, the module
-uses a kretprobe on `fpregs_restore_userregs` instead. When per-process XCR0
-is needed, the module refuses to load if that probe cannot be registered.
-The kernel log shows `exit=fpregs_restore_userregs` when it is active.
+The compiler can change how a kernel restores FPU state without changing the
+kernel API. The module watches both `switch_fpu_return` and
+`fpregs_restore_userregs` when available. It uses the first matching call
+after the kernel signals a pending restore on return to userspace. This also
+avoids treating a nested call or a restore during a fork as a second return.
+
+After a kernel upgrade, run `artitux --check`. The updated launcher checks
+the module's counters before and after exercising the XCR0 path.
+Unchanged previous misses appear as history. A nonzero
+`unhandled_returns` means a pending restore was still outstanding at the next
+task switch or user return. A nonzero `switch_fpu_missed` means a probe missed
+an event. Both counters cover the lifetime of the loaded module. If either
+is nonzero, report the kernel version and both values. Run `make vm-test`
+where KVM is available to verify the behavior on a fresh boot.
 
 ## How it works
 
 - Exposes `/dev/artitux` (mode `0666`) with both `ioctl` ([artitux_kmod.h](artitux_kmod.h)) and text `read`/`write` interfaces.
 - Policies are armed on the calling task before `exec` and inherited across `fork`, threads, and `exec`:
   - `umip` (`ARTITUX_FLAG_UMIP`): writes `umip_dummy_limit` (`0x007F`) for `SGDT` and `umip_idt_limit` (`0x0FFF`) for `SIDT` under UMIP while keeping full AVX-512.
-  - `xcr0` (`ARTITUX_FLAG_XCR0_7`): switches userspace `XCR0` to `0x7` lazily on the kernel FPU lifecycle (`sched_switch`, `kernel_fpu_begin_mask`, `XSAVE`/`XRSTOR` paths, `switch_fpu_return`, and `user_return_notifier`).
+  - `xcr0` (`ARTITUX_FLAG_XCR0_7`): switches userspace `XCR0` to `0x7` lazily on the kernel FPU lifecycle (`sched_switch`, `kernel_fpu_begin_mask`, `XSAVE`/`XRSTOR` paths, FPU return probes, and `user_return_notifier`).
 - Unloads cleanly (`modprobe -r artitux_kmod`) once no tracked processes remain.
 
 ## Interface & parameters
@@ -81,6 +92,6 @@ The kernel log shows `exit=fpregs_restore_userregs` when it is active.
 - `umip_global=0|1` (default `0`): apply the UMIP `SGDT`/`SIDT` fixup systemwide instead of per-process.
 - `umip_dummy_limit=0x007f`: 16-bit GDT limit written for `SGDT`.
 - `umip_idt_limit=0x0fff`: 16-bit IDT limit written for `SIDT`.
-- Read-only counters under `/sys/module/artitux_kmod/parameters/`: `host_xcr0`, `tracked_tasks`, `active_xcr0_tasks`, `policy_failures`, `xcr0_switches`, `umip_fixups`, `switch_fpu_missed`.
+- Read-only counters under `/sys/module/artitux_kmod/parameters/`: `host_xcr0`, `tracked_tasks`, `active_xcr0_tasks`, `policy_failures`, `xcr0_switches`, `umip_fixups`, `switch_fpu_missed`, `unhandled_returns`.
 
 A nonzero `policy_failures` count means the module could not allocate a policy for a new task. Check for memory pressure if a game fails to start.

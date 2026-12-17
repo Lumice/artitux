@@ -120,6 +120,7 @@ unsafe fn dispatcher_target_for_process(
     entry_rsp: u64,
     original: u64,
     artifact: bool,
+    qpc: u64,
 ) -> u64 {
     let _dispatch_guard = unsafe { crate::artifact::wine_dispatch_guard() };
     if !artifact || original == 0 {
@@ -127,6 +128,13 @@ unsafe fn dispatcher_target_for_process(
     }
     let trap_rsp = entry_rsp.saturating_add(8);
     super::artifact_flags::retire(trap_rsp);
+
+    // Replaying every counter read via SIGSYS stalls combat in South Park
+    // (#11). Only the resolved Wine export takes this shortcut, even when
+    // another stub uses the same service number.
+    if qpc != 0 && stub_for_return(return_address) == Some(qpc) {
+        return original;
+    }
 
     let Some(raw) = find_artifact_wine_syscall(return_address, service) else {
         return original;
@@ -158,7 +166,16 @@ unsafe fn dispatcher_target_for_frame(
         frame.xmm[5] = [0, 0];
         return original;
     }
-    unsafe { dispatcher_target_for_process(return_address, service, entry_rsp, original, artifact) }
+    unsafe {
+        dispatcher_target_for_process(
+            return_address,
+            service,
+            entry_rsp,
+            original,
+            artifact,
+            crate::artifact_loader::wine_qpc(),
+        )
+    }
 }
 
 /// Private stacks for the bridge's Rust selector, one slot per Windows thread
@@ -437,6 +454,10 @@ mod tests {
         }
 
         fn select(&self, service: u64, original: u64, artifact: bool) -> u64 {
+            self.select_with_clock(service, original, artifact, 0)
+        }
+
+        fn select_with_clock(&self, service: u64, original: u64, artifact: bool, qpc: u64) -> u64 {
             unsafe {
                 super::dispatcher_target_for_process(
                     self.stack[0],
@@ -444,6 +465,7 @@ mod tests {
                     self.stack.as_ptr() as u64,
                     original,
                     artifact,
+                    qpc,
                 )
             }
         }
@@ -648,6 +670,19 @@ mod tests {
         assert_eq!(&capture[7..9], &[0, 0]);
         assert_eq!(capture[9], capture[11]);
         assert_eq!(capture[12], unsafe { libc::getpid() } as u64);
+    }
+
+    #[cfg(all(feature = "artifact", not(miri)))]
+    #[test]
+    fn only_the_resolved_wine_counter_uses_the_original_dispatcher() {
+        let clock = WineCallStub::new();
+        let other = WineCallStub::new();
+        let qpc = clock.code.as_ptr() as u64 + WineCallStub::START as u64;
+        let select = |stub: &WineCallStub| {
+            stub.select_with_clock(WineCallStub::SERVICE, WineCallStub::ORIGINAL, true, qpc)
+        };
+        assert_eq!(select(&clock), WineCallStub::ORIGINAL);
+        assert_eq!(select(&other), other.raw_address() | super::RAW_TARGET_TAG);
     }
 
     #[cfg(all(feature = "artifact", not(miri)))]

@@ -57,6 +57,8 @@ If your game already works with LinUwUx, keep using it.
 - Rayman Legends Retold
 - Rayman Origins Enhanced Edition (VBS 2.0)
 - South Park: The Fractured But Whole
+- Planet Coaster 2
+- Sonic Racing: CrossWorlds
 
 VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
 [VBS 2.0](#vbs-20).

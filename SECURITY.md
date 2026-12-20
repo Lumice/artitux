@@ -10,18 +10,23 @@
 
 ## Reporting a Vulnerability
 
-Do not report security vulnerabilities in public issues, discussions, pull
-requests, or release comments. Use [GitHub Private Vulnerability
-Reporting](https://github.com/Lumice/artitux/security/advisories/new)
-instead.
+[Report a vulnerability privately on GitHub](https://github.com/Lumice/artitux/security/advisories/new).
+Keep security reports out of public issues, discussions, pull requests and
+release comments.
 
-Include a clear description of the impact, affected versions, reproduction
-steps, and a minimal proof of concept where possible. Do not include private
-credentials, account details, or proprietary game files.
+### What to include
 
-Reports will be acknowledged within seven calendar days. The maintainer will
-work with reporters to validate the issue, prepare a fix, and coordinate public
-disclosure after affected users have a reasonable opportunity to update.
+- The impact and affected versions
+- Steps to reproduce the issue
+- A minimal proof of concept, if possible
+
+Remove credentials, account details and proprietary game files before submitting.
+
+### What happens next
+
+The maintainer will acknowledge your report within **seven calendar days**,
+work with you to validate the issue and prepare a fix, then coordinate public
+disclosure once affected users have had a reasonable opportunity to update.
 
 ## Scope
 

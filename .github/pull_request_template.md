@@ -6,17 +6,14 @@ Describe the change and the resulting behaviour.
 
 Explain the problem this solves. Link a related issue when one exists.
 
-Closes #
+<!-- If this PR resolves an issue, add Closes #123 here. -->
 
 ## Validation
 
-List the commands and manual testing you performed. For runtime changes,
-include the game, launcher, Wine or Proton version, and result.
-
-```text
-Commands:
-Manual testing:
-```
+- Commands run and results
+- Manual checks and results
+- For runtime changes, include the game, launcher and Wine or Proton version.
+  If you couldn’t test the change, explain why.
 
 ## Checklist
 

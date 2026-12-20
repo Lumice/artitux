@@ -1,16 +1,30 @@
 # artitux_kmod
 
-Per-process `XCR0 = 0x7` and UMIP (`SGDT`/`SIDT` limit) DKMS kernel module for Artitux.
+The optional Artitux kernel module lets you apply CPU settings to individual
+games while keeping AVX-512 available to other programs.
 
-> [!NOTE]
-> `artitux_kmod` is optional. VBS 2.0 releases such as Rayman Origins Enhanced
-> Edition need `XCR0 = 0x7`, which this module (or a `clearcpuid` kernel
-> parameter) provides. VBS 1.9 games only need it if you want per-process UMIP
-> handling instead of `umip_patch`.
+- **VBS 2.0** games such as Rayman Origins Enhanced Edition need `XCR0 = 0x7`.
+  See the [setup guide](../docs/vbs-2.0.md) for the module and kernel parameter options.
+- **VBS 1.9** games only need this module if you want per-process UMIP
+  handling for `SGDT` and `SIDT` in place of `umip_patch`.
 
 ## Install
 
-Requires `dkms`, `make`, your kernel's compiler (`gcc`, or `clang`/`llvm` on Clang-built kernels), and the kernel headers for your running kernel (`uname -r`).
+### 1. Check prerequisites
+
+- Install Git, DKMS and Make.
+- Run `uname -r` and install the headers for that kernel.
+- Use the compiler that built your kernel. Install GCC for GCC builds or
+  Clang and LLVM for Clang builds.
+
+> [!IMPORTANT]
+> If Secure Boot is enabled, configure DKMS MOK signing first so
+> `modprobe` can load the module.
+
+### 2. Install or update
+
+For a fresh copy, run all three commands. If you already have the source
+version you want, run only the last command from `artitux/kmod`.
 
 ```sh
 git clone https://github.com/Lumice/artitux.git
@@ -18,19 +32,41 @@ cd artitux/kmod
 sudo make install-dkms
 ```
 
-`sudo make install-dkms` builds and installs the module via DKMS (for both first-time installs and upgrades), enables autoloading at boot (`/etc/modules-load.d/artitux.conf`), and loads `artitux_kmod` right away. If Secure Boot is enabled, DKMS MOK signing must be configured so `modprobe` can load the module.
+DKMS builds and installs the module. The installer loads it immediately
+and creates `/etc/modules-load.d/artitux.conf` to load it at boot.
 
-An upgrade builds in a private DKMS tree before switching the target kernel. If the build fails, the installer prints the compiler log. If installation or loading fails, it attempts to restore the previous build. A running game can hold the old module open. In that case, reload the module after closing the game or reboot.
+If the old module is still in use, close all games using it. Reboot or
+reload the module with this command.
 
-Reinstalling identical sources on a kernel with a working installation reuses its build. If the running module still differs from the installed build, the installer repeats the reload warning. When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.4.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
+```sh
+sudo modprobe -r artitux_kmod && sudo modprobe artitux_kmod
+```
 
-Verify that it is active:
+<details>
+<summary>How upgrades and recovery work</summary>
+
+An upgrade builds in a private DKMS tree before switching the target kernel. If the build fails, the installer prints the compiler log. If installation or loading fails, it attempts to restore the previous build.
+
+Reinstalling identical sources on a kernel with a working installation reuses its build. If the running module still differs from the installed build, the installer repeats the reload warning.
+
+When another build needs the same package version, the installer assigns a local DKMS revision such as `0.1.4.local1`. DKMS autoinstall can build for a new kernel after an explicit installation succeeds. Kernels that already have this module keep their selected versions until explicitly upgraded.
+
+</details>
+
+### 3. Verify the installation
 
 ```sh
 ~/.local/bin/artitux --check
 ```
 
-Both `UMIP` and `XCR0` should report `ok` via `artitux_kmod` (or check `cat /dev/artitux` directly).
+Check that `UMIP` reports `ok`. For VBS 2.0, `XCR0` must also report `ok`.
+If `XCR0` shows `info` and asks for `--sysroot`, follow the
+[AVX-512 setup guide](../docs/vbs-2.0.md#systems-built-for-avx-512-cachyos-znver4-and-v4)
+and check again.
+
+A successful check can omit the module name, for example when your CPU
+already has the required settings or Artitux uses a sysroot.
+You can also read the module status with `cat /dev/artitux`.
 
 ## Uninstall
 
@@ -42,40 +78,71 @@ sudo make uninstall-dkms
 
 ## Build & test locally (optional)
 
-You do not need these steps to install via DKMS. From `artitux/kmod` (or add `-C kmod` from the repo root):
+Skip these tests for a normal DKMS installation. Run the commands from
+`artitux/kmod`, or add `-C kmod` when running Make from the repository root.
 
-- Build `artitux_kmod.ko` in place without installing:
+### Build without installing
 
-  ```sh
-  make all
-  ```
+```sh
+make all
+```
 
-- Run the QEMU/KVM self-test against `/boot/vmlinuz-$(uname -r)` (requires `qemu-system-x86_64`, `/dev/kvm`, static and 32-bit `gcc`, and a readable kernel image):
+This creates `artitux_kmod.ko` in the current directory.
 
-  ```sh
-  make vm-test
-  ```
+### Test in a disposable guest
 
-  The VM also checks that interrupt-context FPU use preserves the restricted and unrestricted CPU states. Run `ARTITUX_VM_MODE=umip make vm-test` for a separate UMIP test with QEMU software emulation, including on hosts without UMIP.
+You need kernel headers, `cpio`, `gzip`, `qemu-system-x86_64`, GCC with static and
+32-bit build support, and a readable `/boot/vmlinuz-$(uname -r)` image.
+The full suite also requires access to `/dev/kvm`.
 
-  The full suite requires a host that exposes UMIP and AVX-512 to the guest. If the guest CPU lacks UMIP, the test reports `XCR0 PASSED, UMIP SKIPPED` when the remaining checks pass. A missing hook on a guest with UMIP still fails the test. `make vm-test` boots a disposable guest (`-cpu host -smp 4`) to verify UMIP, `XCR0 = 0x7`, 64-bit and ia32 signals/sigreturn, `ptrace`, threads/forks, concurrent AVX-512/PKRU, and module unload/reload.
+```sh
+make vm-test
+```
+
+The full suite needs a host that exposes UMIP and AVX-512 to the guest.
+If the guest lacks UMIP and the other checks pass, expect
+`XCR0 PASSED, UMIP SKIPPED`. A missing hook still fails the test when
+the guest has UMIP.
+
+<details>
+<summary>What the full KVM suite tests</summary>
+
+The guest (`-cpu host -smp 4`) checks UMIP, `XCR0 = 0x7`, 64-bit and ia32
+signals and sigreturn, `ptrace`, threads and forks, concurrent AVX-512 and
+PKRU use, and module unload and reload. It also checks that interrupt-context
+FPU use preserves both restricted and unrestricted CPU states.
+
+</details>
+
+### Test UMIP only
+
+This separate test uses QEMU software emulation and works even on hosts
+without UMIP. It skips the rest of the KVM suite.
+
+```sh
+ARTITUX_VM_MODE=umip make vm-test
+```
 
 ### Checking a new kernel
 
-The compiler can change how a kernel restores FPU state without changing the
-kernel API. The module watches both `switch_fpu_return` and
-`fpregs_restore_userregs` when available. It uses the first matching call
-after the kernel signals a pending restore on return to userspace. This also
-avoids treating a nested call or a restore during a fork as a second return.
+1. Run `~/.local/bin/artitux --check` after upgrading. The launcher compares counters
+   before and after exercising the XCR0 path. It labels unchanged misses as history.
+2. If either counter below is nonzero, report your kernel version and both
+   values. They cover the lifetime of the loaded module.
+3. If KVM is available, run `make vm-test` to check a fresh boot.
 
-After a kernel upgrade, run `artitux --check`. The updated launcher checks
-the module's counters before and after exercising the XCR0 path.
-Unchanged previous misses appear as history. A nonzero
-`unhandled_returns` means a pending restore was still outstanding at the next
-task switch or user return. A nonzero `switch_fpu_missed` means a probe missed
-an event. Both counters cover the lifetime of the loaded module. If either
-is nonzero, report the kernel version and both values. Run `make vm-test`
-where KVM is available to verify the behavior on a fresh boot.
+Read both counters in `/sys/module/artitux_kmod/parameters/`.
+
+| Counter | What a nonzero value means |
+| --- | --- |
+| `unhandled_returns` | A restore was still pending at the next task switch or return to userspace. |
+| `switch_fpu_missed` | A probe missed an event. |
+
+Compiler changes can affect how the kernel restores FPU state even when its
+API stays the same. The module watches `switch_fpu_return` and
+`fpregs_restore_userregs` when available. It uses the first matching call
+after the kernel signals a pending restore on return to userspace. This
+avoids counting nested calls or restores during a fork as a second return.
 
 ## How it works
 

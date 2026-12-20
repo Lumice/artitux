@@ -1,8 +1,7 @@
 # Contributing to Artitux
 
-Thanks for helping improve Artitux. Small, focused contributions are easiest
-to review and safest to test in a runtime that interposes low-level Wine and
-Proton behaviour.
+Keep each contribution focused on one change. This makes it easier to
+review and test how Artitux interacts with Wine and Proton.
 
 ## Before You Start
 
@@ -16,6 +15,8 @@ Proton behaviour.
 
 ## Development
 
+### Build the library
+
 Install Rust 1.98 or newer, a native C linker, and GNU binutils. Then build the
 library:
 
@@ -26,11 +27,13 @@ cargo xtask build
 It is written to `target/runtime/Artitux.so`. Use `--debug` for a debug build
 or `--output /absolute/path/Artitux.so` for another location.
 
+### Prepare your change
+
 Create a branch from `main`, make one focused change, and keep the unsafe
 boundary as small and clear as possible. Prefer descriptive names and simple
 control flow over source comments.
 
-Run these checks before opening a pull request:
+### Check your changes before opening a pull request
 
 ```sh
 cargo fmt --all --check
@@ -39,12 +42,12 @@ cargo test --workspace --locked
 cargo doc --workspace --no-deps --locked
 cargo xtask build
 bash tests/launcher.sh target/runtime/Artitux.so
+bash tests/dkms.sh
 ```
 
-If the change affects runtime behaviour, test it with the relevant Wine or
-Proton setup and describe the game, launcher, runner version, and observed
-result in the pull request. Changes to component boundaries should also be
-checked against the feature combinations exercised by CI.
+- **Runtime changes** — Test the affected Wine or Proton setup. In the pull
+  request, include the game, launcher, runner version and result.
+- **Component boundaries** — Check the feature combinations exercised by CI.
 
 ## Pull Requests
 

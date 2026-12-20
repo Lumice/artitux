@@ -5,19 +5,23 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 Artitux is a fork of [LinUwUx](https://github.com/brcly/linuwux-runtime) for
-Artifact releases. It loads into the game through `LD_PRELOAD` and works with
-stock Proton and Wine. It does not patch the Proton installation or the game
-executable. If a game already works with LinUwUx, use LinUwUx.
+Artifact releases. It works with stock Proton and Wine by loading a library
+through `LD_PRELOAD`. Your game executable and Proton installation stay unchanged.
+If your game already works with LinUwUx, keep using it.
+
+[Confirmed titles](#confirmed-titles) · [Requirements](#requirements) ·
+[Launchers](docs/launchers.md) · [Configuration](docs/configuration.md) ·
+[Troubleshooting](#troubleshooting)
 
 ## Quick start
 
-1. Install Artitux:
+1. **Install Artitux** for your user account.
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Lumice/artitux/main/install.sh | bash
    ```
 
-2. Check your system:
+2. **Check your system** before launching a game.
 
    ```sh
    ~/.local/bin/artitux --check
@@ -26,21 +30,24 @@ executable. If a game already works with LinUwUx, use LinUwUx.
    If a line shows `FAIL`, fix it before you continue. See
    [Requirements](#requirements).
 
-3. In Steam, set the game's launch options to:
+   For [VBS 2.0 games](#vbs-20), also check the `XCR0` line.
+
+3. **Set your Steam launch options.** Right-click the game, open
+   **Properties → General → Launch Options** and paste this line.
 
    ```text
    /home/USERNAME/.local/bin/artitux %command%
    ```
 
    Replace `USERNAME` with your user name. For other launchers, Gamescope and
-   MangoHud, see [docs/launchers.md](docs/launchers.md).
+   MangoHud, see [the launcher guide](docs/launchers.md).
 
 ## Confirmed titles
 
 - Football Manager 27 v27.0.1.2494769 (GE-Proton11-9 via Faugus)
 - Planet Zoo 2 v1.0.10
 - Anno 117: Pax Romana v3.0.1
-- Assassin's Creed Black Flag Resynced Title Update 1.0.8
+- Assassin’s Creed Black Flag Resynced Title Update 1.0.8
 - F1 25 v1.0.141.7865
 - Crimson Desert
 - Stellar Blade
@@ -59,41 +66,53 @@ VBS 2.0 support is experimental. Rayman Origins Enhanced Edition needs it. See
 - x86-64 Linux with glibc 2.34 or newer
 - A 64-bit Wine or Proton (Valve Proton, Proton Experimental, GE-Proton or
   UMU), or a modern WoW64 setup
-- CPUID faulting, FSGSBASE in user space, and UMIP disabled or handled.
-  `artitux --check` checks all of these:
-  - **UMIP**: Intel 9th generation and newer and AMD Ryzen 3000 and newer
-    usually have it. Load `umip_patch`, or install the optional
-    [artitux_kmod](kmod/README.md) module if you want per-process UMIP handling
-    (it also handles per-process `XCR0 = 0x7` for VBS 2.0). The `clearcpuid=514`
-    kernel parameter also works for VBS 1.9 games and needs no module, so it
-    suits Secure Boot systems that cannot enroll a custom key (tested with
-    Rayman Legends Retold). It turns UMIP off for the whole system, so any
-    program can read the kernel's GDT and IDT addresses. It does not set
-    `XCR0`, so VBS 2.0 games still need the setup in [VBS 2.0](#vbs-20).
-  - **CPUID faulting**: AMD AM4 CPUs up to the Ryzen 5000 series and the Steam
-    Deck need the `cpuid_fault_emulation` DKMS module (not included). It needs
-    the kernel headers and AMD virtualization enabled in the firmware. The module
-    conflicts with AMD KVM. Keep it installed with DKMS and load it on demand
-    when no VMs are using KVM. See the [CPUID Fault Emulation project](https://github.com/dnmodder/cpuid-fault-emulation)
-    for its systemd service and how to restore KVM after playing.
+- User-space FSGSBASE, CPUID faulting and either disabled or handled UMIP
 
-Native 32-bit Wine processes cannot load the library and may print a
-`wrong ELF class` warning.
+Run `~/.local/bin/artitux --check` to see which requirements need attention.
+Native 32-bit Wine processes can’t load the library and may print
+`wrong ELF class`.
+
+### If the UMIP check fails
+
+Most Intel CPUs from the 9th generation onward and AMD CPUs from the
+Ryzen 3000 series onward support UMIP. Choose one of these options.
+
+- **Per game** — Install [artitux_kmod](kmod/README.md). It can also set
+  `XCR0 = 0x7` for VBS 2.0 games.
+- **Existing module** — Load `umip_patch` if you use it.
+- **Without a module** — For VBS 1.9, the kernel parameter `clearcpuid=514`
+  works on Secure Boot systems where you can’t enroll a custom key.
+  We tested this with Rayman Legends Retold.
+
+> [!WARNING]
+> `clearcpuid=514` disables UMIP system-wide. Any program can then read the
+> kernel’s GDT and IDT addresses. This setting leaves `XCR0` unchanged.
+
+### If the CPUID faulting check fails
+
+AMD AM4 CPUs through Ryzen 5000 and the Steam Deck need the separate
+[`cpuid_fault_emulation` DKMS module](https://github.com/dnmodder/cpuid-fault-emulation).
+
+1. Install your kernel headers and enable AMD virtualization in the firmware.
+2. Install the module with DKMS. It conflicts with AMD KVM, so load it
+   only when no virtual machines are using KVM.
+3. Follow the project’s instructions for its systemd service and for
+   restoring KVM after playing.
 
 ## VBS 2.0
 
-Rayman Origins Enhanced Edition is a VBS 2.0 release, so it needs the `XCR0`
-setup below. Apart from the older Phantom Blade Zero build, the other confirmed
-titles use VBS 1.9 and do not need it.
+**Experimental support** applies to Rayman Origins Enhanced Edition and
+Phantom Blade Zero build 26367565. The other confirmed titles use VBS 1.9
+and can skip this setup.
 
-Artitux selects VBS 1.9 or VBS 2.0 mode by itself. VBS 2.0 releases need the
-CPU state XCR0 to be `0x7`. The `XCR0` line in `artitux --check` shows whether
-your system is ready. You can either install the included
-[artitux_kmod](kmod/README.md) module to apply `XCR0 = 0x7` only to VBS 2.0
-games while keeping AVX-512 enabled for everything else, or use a `clearcpuid`
-kernel parameter. See [docs/vbs-2.0.md](docs/vbs-2.0.md) for setup steps.
-On systems built for AVX-512, such as CachyOS with its `znver4` or `v4`
-repositories, VBS 2.0 also needs `artitux --sysroot` (same page).
+Artitux detects the mode automatically. VBS 2.0 requires `XCR0 = 0x7`.
+If the `XCR0` line in `~/.local/bin/artitux --check` doesn’t show `ok`, follow the
+[VBS 2.0 setup guide](docs/vbs-2.0.md) to choose between the per-game
+kernel module and a system-wide kernel parameter.
+
+> [!IMPORTANT]
+> If your packages require AVX-512, as with CachyOS `znver4` or `v4`, use
+> the module and [set up the sysroot](docs/vbs-2.0.md#systems-built-for-avx-512-cachyos-znver4-and-v4).
 
 ## 16 CPUs
 
@@ -102,48 +121,56 @@ count. Some games break when Wine sees a different number (Planet Zoo 2 hangs
 at startup), so Artitux shows Wine exactly 16: the first 16 on larger CPUs, and
 your threads repeated on smaller ones.
 
-Other games, such as Assassin's Creed Black Flag, work with more. To give a game
+Other games, such as Assassin’s Creed Black Flag, work with more. To give a game
 all of your CPUs, add `ARTITUX_CPU_CAP=0` before the wrapper in its launch
 options. If the game then hangs or shows a white screen, remove it again. See
 [docs/configuration.md](docs/configuration.md#set-automatically).
 
 ## Troubleshooting
 
-- Run `~/.local/bin/artitux --check` first, especially after a reboot.
-- An Artifact dialog such as `Intercepted DeleteFileW` usually means that a
-  prerequisite is missing. Run `artitux --check` before changing game files.
-- A dialog that says to run `VBS.cmd` means a VBS 2.0 game and XCR0 is not
-  `0x7`. See [docs/vbs-2.0.md](docs/vbs-2.0.md).
-- An error about a missing Visual C++ runtime: with Steam closed, run
-  `protontricks APPID vcrun2022` for the game's prefix.
-- `artitux: command not found`: use the full path.
-- If Rayman Legends Retold crashes or stays on a black screen with GE-Proton11-17,
-  update Artitux. GE-Proton11-15 also worked in our tests.
-- The game does not start: try it with no other wrappers, and make sure a
-  sandboxed launcher can see the wrapper and the library.
+Run `~/.local/bin/artitux --check` first, especially after a reboot.
 
-To collect a debug log, use:
+| Symptom | What to try |
+| --- | --- |
+| `Intercepted DeleteFileW` or another Artifact dialog | Check for missing [requirements](#requirements) before changing game files. |
+| A prompt to run `VBS.cmd` | Follow the [VBS 2.0 guide](docs/vbs-2.0.md) to set `XCR0` to `0x7`. |
+| Missing Visual C++ runtime | Close Steam. Run `protontricks -l` to find the game’s prefix ID, then replace `APPID` in `protontricks APPID vcrun2022` with that ID. For other launchers, install `vcrun2022` with their prefix tools. |
+| `artitux: command not found` | Use the full path `~/.local/bin/artitux` in your terminal. |
+| The game won’t start | Remove other wrappers. If the launcher runs in a sandbox, check that it can access the wrapper and library. |
+
+### Report a bug
+
+To collect logs, replace `USERNAME` and use these Steam launch options.
 
 ```text
 ARTITUX_DEBUG=1 ARTITUX_LOG=/tmp/artitux.log PROTON_LOG=1 /home/USERNAME/.local/bin/artitux %command%
 ```
 
-Then open a
-[bug report](https://github.com/Lumice/artitux/issues/new?template=bug_report.yml)
-with the output of `artitux --version` and `--check`, the Artitux log, and the
-Proton or launcher log. All settings are listed in
-[docs/configuration.md](docs/configuration.md). See
-[CONTRIBUTING.md](CONTRIBUTING.md) for pull requests and building from source,
-and [SECURITY.md](SECURITY.md) for security issues.
+Reproduce the problem, then [open a bug report](https://github.com/Lumice/artitux/issues/new?template=bug_report.yml).
+Remove private information before attaching the following.
+
+- Output from `~/.local/bin/artitux --version` and `~/.local/bin/artitux --check`
+- The Artitux log at `/tmp/artitux.log`
+- The Proton or launcher log
+
+For build instructions and pull requests, see [Contributing](CONTRIBUTING.md).
+Report security issues [privately](SECURITY.md).
 
 ## Uninstall
+
+Close the games and remove Artitux from their launch options. Remove the
+launcher and library link with the following command.
 
 ```sh
 rm -f "$HOME/.local/bin/artitux" "$HOME/.local/share/artitux/Artitux.so"
 ```
 
-If you installed with `--global`, also remove `/usr/local/bin/artitux`. Then
-remove `artitux` from your launch options.
+If you installed with `--global`, also remove `/usr/local/bin/artitux`.
+
+To reclaim disk space, remove the downloaded builds in
+`~/.local/share/artitux/releases/`. If you created a sysroot, remove
+`~/.local/share/artitux/sysroot/` or your custom `ARTITUX_SYSROOT` directory
+after checking that it contains the `.artitux-sysroot` marker and no personal files.
 
 If you also installed the optional kernel module, close any games using it and
 run `sudo make -C kmod uninstall-dkms` from the Artitux source directory.

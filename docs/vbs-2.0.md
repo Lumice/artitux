@@ -7,7 +7,7 @@
 
 ## How Artitux selects the mode
 
-Artitux recognizes VBS 2.0 releases by itself: their `artifact.dll` contains
+Artitux selects VBS 2.0 automatically when `artifact.dll` contains
 the check that asks you to run `VBS.cmd`. Other releases use VBS 1.9 mode.
 
 A VBS 2.0 release only starts when `XCR0` is `0x7`. Otherwise it shows a
@@ -24,128 +24,238 @@ VBS 2.0 mode already reports AVX support. It does not need `PROTON_AVX=1`.
 
 ## Option 1: Keep AVX-512 with `artitux_kmod` (recommended)
 
-Artitux includes a DKMS kernel module in [kmod/](../kmod/README.md) that sets
-`XCR0 = 0x7` only for VBS 2.0 games and handles UMIP (`SGDT`/`SIDT`). VBS 1.9
-games and the rest of the system keep full AVX-512 and PKU. It can be unloaded
-normally with `modprobe -r artitux_kmod` when no tracked games are running.
+Use this option to keep AVX-512 and PKU available to your other apps and
+VBS 1.9 games. The [kernel module](../kmod/README.md) sets `XCR0` to `0x7`
+only for VBS 2.0 games. It also handles UMIP (`SGDT` and `SIDT`).
 
-1. Install your kernel headers and DKMS (and QEMU/KVM if you want to run the
-   optional VM check), then clone this repository:
+### 1. Get the module
 
-   ```sh
-   git clone https://github.com/Lumice/artitux.git
-   cd artitux
-   ```
+Install Git, DKMS and the headers for your running kernel using your
+distribution’s package manager. If you already have a copy of the Artitux
+repository, open a terminal in its root directory and skip the clone step.
 
-2. Optional: test the module in a disposable QEMU/KVM guest against your
-   installed kernel:
+```sh
+git clone https://github.com/Lumice/artitux.git
+cd artitux
+```
 
-   ```sh
-   make -C kmod vm-test
-   ```
+<details>
+<summary>Optional — Test the module in a virtual machine</summary>
 
-3. Install (or upgrade) via DKMS and enable loading at boot (signs
-   automatically if DKMS MOK signing is configured for Secure Boot):
+If you have QEMU/KVM installed, you can test the module with your installed
+kernel in a disposable virtual machine before installing it on your system.
 
-   ```sh
-   sudo make -C kmod install-dkms
-   ```
+```sh
+make -C kmod vm-test
+```
 
-   To remove the module later:
+</details>
 
-   ```sh
-   sudo make -C kmod uninstall-dkms
-   ```
+### 2. Install or update the module
 
-4. If you installed Artitux before `v1.1.1`, re-run `install.sh` so your
-   `artitux` launcher knows how to arm `/dev/artitux`. Then check readiness:
+```sh
+sudo make -C kmod install-dkms
+```
 
-   ```sh
-   ~/.local/bin/artitux --check
-   ```
+This also loads the module automatically at boot. If you use Secure Boot,
+DKMS signs the module automatically when MOK signing is configured.
 
-   Both `UMIP` and `XCR0` should report `ok` via `artitux_kmod`.
+### 3. Check that Artitux is ready
 
-5. Launch games in Steam normally with no extra wrapper:
+If you installed Artitux before `v1.1.1`, run `./install.sh` again first.
+Older launchers can’t use the module.
 
-   ```text
-   /home/USERNAME/.local/bin/artitux %command%
-   ```
+```sh
+~/.local/bin/artitux --check
+```
 
-   `artitux` arms UMIP automatically and only arms `XCR0 = 0x7` when the game
-   is a VBS 2.0 release (or when `ARTITUX_XCR0=1` / `ARTITUX_VBS20=1` is set).
+Look for **`ok` on both the `UMIP` and `XCR0` lines**. If `XCR0` shows
+`info` and asks for `--sysroot`, complete the extra setup below and check again.
+
+> [!IMPORTANT]
+> If your system uses packages built for AVX-512, including the CachyOS
+> `znver4` or `v4` repositories, follow the
+> [extra setup steps below](#systems-built-for-avx-512-cachyos-znver4-and-v4)
+> before launching the game.
+
+### 4. Set the Steam launch options
+
+In Steam, right-click the game and open **Properties → General → Launch Options**.
+Paste this line and replace `USERNAME` with your Linux username.
+
+```text
+/home/USERNAME/.local/bin/artitux %command%
+```
+
+Launch the game as usual. Artitux handles UMIP automatically and detects
+when a game needs `XCR0 = 0x7`. You can also force this setting with
+`ARTITUX_XCR0=1` or `ARTITUX_VBS20=1`.
+
+<details>
+<summary>Optional — Unload or uninstall the module</summary>
+
+Close all games using the module first. To unload it until the next boot, run
+
+```sh
+sudo modprobe -r artitux_kmod
+```
+
+To uninstall it, run this from the Artitux repository directory.
+
+```sh
+sudo make -C kmod uninstall-dkms
+```
+
+</details>
 
 ### Systems built for AVX-512 (CachyOS `znver4` and `v4`)
 
-Some distributions build their packages for x86-64-v4 or znver4, for example
-the CachyOS `znver4` and `v4` repositories. Those packages use AVX-512, so they
-crash (`SIGILL`) when `XCR0` is `0x7`. Without the step below, a VBS 2.0 game
-can fail before Wine starts. The `XCR0` line in `artitux --check` tests host
-programs without changing your Wine prefix. If the result is `unknown`, check
-that both `bash` and `python3` are available and run the check again. The test
-does not run Proton inside the container. Enable `ARTITUX_DEBUG=1` to see
-errors from the deferred XCR0 request during launch.
+**You only need this extra setup if your system packages require AVX-512.**
+This includes CachyOS installations using the `znver4` or `v4` repositories.
+You can skip this section if your CPU supports AVX-512 but your packages
+don’t require it.
 
-On Arch Linux and CachyOS, build a private set of generic Arch Linux libraries
-once:
+> [!WARNING]
+> **Keep using Option 1 on these systems.** Option 2 disables AVX-512
+> system-wide, which can cause programs across your system to crash.
+
+VBS 2.0 games run with AVX-512 disabled. If they load system libraries that
+require it, they can crash with an illegal instruction (`SIGILL`) before
+Wine even starts. Artitux can use a separate set of compatible libraries
+called a *sysroot* while leaving your system libraries in place.
+
+#### 1. Create the sysroot
+
+On Arch Linux or CachyOS, run this once as your regular user, without `sudo`.
 
 ```sh
 ~/.local/bin/artitux --sysroot
 ```
 
-It downloads generic Arch packages for glibc, Mesa and Vulkan,
-including 32-bit libraries and their dependencies. It checks package
-signatures with `archlinux-keyring` and stores
-them in `~/.local/share/artitux/sysroot`. It needs no root rights. With an
-NVIDIA GPU it also copies your installed NVIDIA driver files, so run it again
-after every NVIDIA driver update. `artitux --check` and the launcher remind you.
+Artitux downloads and verifies the libraries, then saves them in
+`~/.local/share/artitux/sysroot`.
 
-To choose a different location, set `ARTITUX_SYSROOT` to a new absolute
-directory path. Rebuilds require an existing Artitux marker and use
-`flock` to prevent simultaneous updates. If replacement fails, Artitux
-restores the previous copy or prints where it was saved.
+> [!IMPORTANT]
+> **NVIDIA users** — Run the same command after every NVIDIA driver update.
+> The sysroot contains a copy of your driver files. The launcher and
+> `~/.local/bin/artitux --check` will remind you when they need updating.
 
-For a VBS 2.0 game, Artitux then gives this library set to the Steam Linux
-Runtime container (Steam and umu-based launchers such as Faugus, Lutris and
-Heroic). Artitux defers the change through the umu launcher script and
-Proton so Python and the Steam Runtime launcher service keep their normal
-CPU features on supported launch paths. Wine and the game run with
-`XCR0 = 0x7`. Set `ARTITUX_DEBUG=1` to log the XCR0 values at startup.
+#### 2. Choose a compatible Proton build
 
-- Select a Proton built for generic x86-64, such as Valve's Proton or
-  GE-Proton, not a build for x86-64-v4 or znver4.
-- For MangoHud, run `ARTITUX_SYSROOT_PACKAGES=mangohud artitux --sysroot` once.
-  Enable MangoHud in Faugus or set `MANGOHUD=1`. Artitux uses the generic
-  Vulkan layer and skips the host MangoHud OpenGL preload. This supports
-  Vulkan games, including games using DXVK or vkd3d-proton.
-- For extra generic libraries, set `ARTITUX_SYSROOT_PACKAGES` to a
-  space-separated list of Arch package names. Rebuilds remember the list.
-  Include `mangohud` in the list to keep it. Set the value to an empty string to clear it.
-  Include the matching `lib32-` packages if needed. Pacman resolves dependencies.
-  The Steam Runtime chooses which libraries to import. Adding a package
-  does not automatically make every host wrapper or preload compatible.
-- `ARTITUX_SYSROOT=0` turns this off for one game.
+Select **Valve’s Proton** or **GE-Proton** in your launcher. Avoid builds
+optimized for `x86-64-v4` or `znver4`, which can require AVX-512.
 
-Option 2 does not help on these systems: turning AVX-512 off for the whole
-system breaks their packages everywhere.
+Launch the game as usual. Artitux automatically provides the sysroot to
+the Steam Linux Runtime for VBS 2.0 games in Steam and umu-based launchers
+such as Faugus, Lutris and Heroic.
+
+#### Troubleshooting and optional settings
+
+<details>
+<summary>The XCR0 check says unknown, or the game still crashes</summary>
+
+If `~/.local/bin/artitux --check` reports `unknown` for `XCR0`, make sure
+both `bash` and `python3` are available, then run the check again.
+
+The check tests programs on your system without changing your Wine prefix.
+It doesn’t run Proton inside the container. If the check passes but the
+game still crashes, set `ARTITUX_DEBUG=1` for the game to log startup
+`XCR0` values and any errors when applying the change.
+
+</details>
+
+<details>
+<summary>Enable MangoHud for Vulkan games</summary>
+
+Run this once, then enable MangoHud in Faugus or set `MANGOHUD=1` for the game.
+
+```sh
+ARTITUX_SYSROOT_PACKAGES=mangohud ~/.local/bin/artitux --sysroot
+```
+
+If you already added extra packages, include them in the same list.
+Artitux uses the generic MangoHud Vulkan layer and skips the system’s
+MangoHud OpenGL preload. This works with Vulkan games, including those
+using DXVK or vkd3d-proton.
+
+</details>
+
+<details>
+<summary>Add or remove extra packages</summary>
+
+Set `ARTITUX_SYSROOT_PACKAGES` to a space-separated list of Arch package
+names when running `~/.local/bin/artitux --sysroot`.
+
+- Include matching `lib32-` packages if needed. Pacman resolves dependencies.
+- Rebuilds remember your list. When replacing it, include `mangohud` to
+  keep MangoHud, or use an empty string to clear the entire list.
+
+The Steam Runtime decides which libraries to import. Some system wrappers
+and preloads may still be incompatible even after you add their packages.
+
+</details>
+
+<details>
+<summary>Change the sysroot location or disable it for one game</summary>
+
+To store the sysroot elsewhere, set `ARTITUX_SYSROOT` to the same absolute
+path when building the sysroot, running checks and launching the game. To disable the sysroot for one game, set
+`ARTITUX_SYSROOT=0` for that game.
+
+</details>
+
+<details>
+<summary>How Artitux builds and uses the sysroot</summary>
+
+Artitux downloads generic Arch packages for glibc, Mesa and Vulkan,
+including 32-bit libraries and dependencies. It verifies package signatures
+with `archlinux-keyring`.
+
+Before rebuilding, Artitux checks for its marker in the existing directory.
+It uses `flock` to prevent simultaneous updates. If replacement fails,
+Artitux restores the previous copy or tells you where it was saved.
+
+On supported launch paths, Artitux delays the `XCR0` change through the
+umu launcher script and Proton. Python and the Steam Runtime launcher
+service keep their normal CPU features. Wine and the game run with
+`XCR0 = 0x7`.
+
+</details>
 
 The idea of a private generic library set comes from
 [Pingu Launcher](https://github.com/MagicalBroccoli/Pingu-Launcher).
 
 ## Option 2: Set `XCR0` to `0x7` with a kernel parameter
 
-If you prefer not to install a kernel module, you can disable AVX-512 and PKU
-systemwide at boot. Check which features your CPU exposes:
+> [!WARNING]
+> Kernel parameters affect every program on your system. If your packages
+> require AVX-512, use [Option 1](#option-1-keep-avx-512-with-artitux_kmod-recommended).
+
+### 1. Check your CPU settings
 
 ```sh
-grep -owE 'avx512f|ospke' /proc/cpuinfo | sort -u
+~/.local/bin/artitux --check
 ```
 
-Add a `clearcpuid` kernel parameter for each listed feature:
+If both `XCR0` and `UMIP` show `ok`, skip the remaining steps.
+If the check reports that your CPU lacks AVX, this option won’t help.
 
-- Both: `clearcpuid=avx512f,pku`
-- Only `ospke`: `clearcpuid=pku`
-- Only `avx512f`: `clearcpuid=avx512f`
-- Neither: `XCR0` is already `0x7`. No change is needed.
+### 2. Choose the boot parameters for your system
 
-Reboot, then run `artitux --check` to confirm `XCR0` reports `ok`.
+- **XCR0** — If the launcher prints `clearcpuid=...`, use the exact value
+  it gives you. It lists the features to disable on your CPU, which can
+  include AVX-512 (`avx512f`), protection keys (`pku`) and AMX (`amx_tile`).
+- **UMIP** — If this line shows `FAIL`, review the
+  [UMIP options](../README.md#if-the-umip-check-fails). Disabling UMIP
+  system-wide lets any program read the kernel’s GDT and IDT addresses.
+
+If you choose to disable UMIP, include `514` in the same comma-separated
+list. For example, if the launcher suggests `clearcpuid=avx512f,pku`,
+the combined parameter is `clearcpuid=avx512f,pku,514`. If only UMIP
+needs changing, use `clearcpuid=514`.
+
+### 3. Verify the result
+
+After changing your kernel boot parameters, reboot and run
+`~/.local/bin/artitux --check` again. Confirm that both `XCR0` and
+`UMIP` report `ok`.
